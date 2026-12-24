@@ -765,8 +765,20 @@ bool SemaChecker::VisitNode(AST::Expr& n) {
     // access: events[a][b][c]
     // level:         1  2  3
     auto ty = NodeType(*arr_sym);
-    auto arr_ty = cast<ArrayType>(ty);
-    assert(arr_ty && "expect the array symbol to be an array type.");
+    auto arr_ty = dyn_cast<ArrayType>(ty);
+    if (!arr_ty) {
+      if (isa<SpannedType>(ty)) {
+        Error1(n.LOC(),
+               "subscript access on a spanned value is not supported; use "
+               ".at(...) to access elements, [] is only for arrays of spanned "
+               "data.");
+        return false;
+      }
+      Error1(n.LOC(), "expect '" + PSTR(arr_sym) +
+                          "' to be an array of spanned data but got " +
+                          PSTR(ty) + ".");
+      return false;
+    }
 
     size_t arr_rank = arr_ty->ArrayRank();
     if (subscription_level > arr_rank) {
@@ -1602,7 +1614,8 @@ bool SemaChecker::VisitNode(AST::DMA& n) {
         }
 
         auto pad_length =
-            h_i->Opts().GetVal() + l_i->Opts().GetVal() + m_i->Opts().GetVal();
+            h_i->Opts().GetVal() + l_i->Opts().GetVal() +
+            (f_shape.ValueAt(i) - sbe::nu(1)) * m_i->Opts().GetVal();
         if (!IsValueItemEqual(f_shape.ValueAt(i) + pad_length,
                               t_shape.ValueAt(i))) {
           Error1(n.LOC(), "Type inconsistent between DMA 'from'(" + PSTR(fty) +

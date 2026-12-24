@@ -1840,6 +1840,7 @@ const ValueItem CuteCodeGen::GenOffset(const ptr<AST::ChunkAt>& ca,
   for (size_t i = 0; i < end_idx; ++i) {
     const auto& sop = ca->OpAt(i);
     if (isa<AST::SOP::Reshape>(sop)) {
+      cur_strd = sop->GetBlockStrides();
       continue;
     } else if (isa<AST::SOP::Tiling>(sop) || isa<AST::SOP::TileAt>(sop) ||
                isa<AST::SOP::SubSpan>(sop)) {
@@ -1862,11 +1863,18 @@ const ValueItem CuteCodeGen::GenOffset(const ptr<AST::ChunkAt>& ca,
       }
       cur_strd = strd;
     } else if (isa<AST::SOP::View>(sop)) {
-      auto off = sop->GetOffsets()->Opts();
+      // View offsets are coordinates in the current view, so they must use
+      // the strides before the view, not the derived view's strides.
       auto strd = sop->GetBlockStrides();
-      for (size_t ith = 0; ith < off.GetVals().size(); ++ith)
-        offset += off.GetVals()[ith] * strd[ith];
-      cur_strd = sop->GetBlockStrides();
+      if (auto off_mv = sop->GetOffsets()) {
+        auto off = off_mv->Opts();
+        assert(off.GetVals().size() == cur_strd.size());
+        for (size_t ith = 0; ith < off.GetVals().size(); ++ith)
+          offset += off.GetVals()[ith] * cur_strd[ith];
+      }
+      // Advance even for a View without .from() so later offsets use its
+      // layout.
+      cur_strd = strd;
     } else
       choreo_unreachable("unsupported spanned operation.");
   }
@@ -9939,7 +9947,7 @@ bool CuteCodeGen::Visit(AST::InThreadsBlock& n) {
   warpspec_wgmma_arrived = false;
   waited_events_.clear();
   if (!n.stmts->None()) {
-    auto pred_str = ExprSTR(n.pred, false);
+    auto pred_str = StripOuterParens(ExprSTR(n.pred, false));
 
     // Detect warpspec pattern from active threads analysis.
     if (n.HasScopeThreadMask() && n.inthreads_level == ParallelLevel::GROUPx4 &&
@@ -9961,7 +9969,8 @@ bool CuteCodeGen::Visit(AST::IfElseBlock& n) {
   if (auto c = dyn_cast<AST::Call>(n.pred->GetReference()))
     IndStream() << "if (" << CallSTR(*c) << ") {\n";
   else
-    IndStream() << "if (" << ExprSTR(n.pred, IsHost()) << ") {\n";
+    IndStream() << "if (" << StripOuterParens(ExprSTR(n.pred, IsHost()))
+                << ") {\n";
   IncrIndent();
   emit_call = true;
   return true;
@@ -9979,7 +9988,8 @@ bool CuteCodeGen::Visit(AST::WhileBlock& n) {
   }
 
   IndStream() << "// while: " << n.LOC() << "\n";
-  IndStream() << "while (" << ExprSTR(n.pred, IsHost()) << ") {\n";
+  IndStream() << "while (" << StripOuterParens(ExprSTR(n.pred, IsHost()))
+               << ") {\n";
   IncrIndent();
 
   return true;

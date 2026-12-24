@@ -156,7 +156,7 @@ bool EarlySemantics::BeforeVisitImpl(AST::Node& n) {
     in_decl = true;
     allow_named_dim = true; // tolerate repeated symbols inside mdspan params
   } else if (auto a = dyn_cast<AST::Assignment>(&n)) {
-    if (!a->AssignToDataElement()) assign_id = a->GetName();
+    if (!a->IsExprLHS() && !a->AssignToDataElement()) assign_id = a->GetName();
   } else if (isa<AST::ForeachBlock>(&n) || isa<AST::WhileBlock>(&n)) {
     inside_loop = true;
   } else if (auto call = dyn_cast<AST::Call>(&n)) {
@@ -945,7 +945,14 @@ bool EarlySemantics::Visit(AST::Expr& n) {
       SetNodeType(n, event_array->RemainderType(1));
     } else if (auto aty = dyn_cast<ArrayType>(lty))
       SetNodeType(n, aty->RemainderType(1));
-    else
+    else if (isa<SpannedType>(lty)) {
+      Error1(n.LOC(),
+             "subscript access on a spanned value is not supported; use "
+             ".at(...) to access elements, [] is only for arrays of spanned "
+             "data.");
+      SetNodeType(n, MakeUnknownType());
+      return false;
+    } else
       SetNodeType(n, lty);
   } else
     choreo_unreachable("operation '" + n.op + "' in expression " + STR(n) +
@@ -1849,6 +1856,24 @@ bool EarlySemantics::Visit(AST::Assignment& n) {
   TraceEachVisit(n);
   auto constant_init = IntegerConstant(n.value);
 
+  if (n.IsExprLHS()) {
+    auto lty = NodeType(*n.lhs_expr);
+    if (!lty || isa<UnknownType>(lty)) {
+      SetNodeType(n, MakeUnknownType());
+      return false;
+    }
+    if (isa<SpannedType>(lty)) {
+      Error1(n.LOC(),
+             "cannot assign to a spanned value; use .at(...) to assign its "
+             "elements.");
+      SetNodeType(n, MakeUnknownType());
+      return false;
+    }
+    Error1(n.LOC(), "unsupported assignment target.");
+    SetNodeType(n, MakeUnknownType());
+    return false;
+  }
+
   // assign to the array element
   if (n.AssignToDataElement()) {
     if (!SSTab().IsDeclared(n.GetDataArrayName()))
@@ -2646,7 +2671,7 @@ bool EarlySemantics::Visit(AST::DMA& n) {
     auto pcfg = dyn_cast<PadConfig>(n.config);
     if (!pcfg) {
       Error1(n.LOC(), "The DMA PAD config is incorrect. The correct form: "
-                      "dma.pad(.async)<{pad_highs}, {pad_lows}, {pad_mids}, "
+                      "dma.pad(.async)<{pad_lows}, {pad_highs}, {pad_mids}, "
                       "padding value>.");
     } else if (pcfg->pad_high->Count() != pcfg->pad_low->Count() ||
                (pcfg->pad_low->Count() != pcfg->pad_mid->Count())) {
