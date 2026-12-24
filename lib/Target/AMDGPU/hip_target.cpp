@@ -48,6 +48,7 @@ public:
     return {
         {"gfx1030", "AMD RDNA 2 (Navi 21)"},
         {"gfx1100", "AMD RDNA 3 (Navi 31)"},
+        {"gfx936", "DCU BW"},
     };
   }
 
@@ -81,6 +82,7 @@ public:
     static std::map<std::string, std::pair<size_t, size_t>> caps = {
         {"gfx1030", {1024, 64ull * 1024}},  // RDNA2: 64KB LDS per WGP
         {"gfx1100", {1024, 128ull * 1024}}, // RDNA3: 128KB LDS per WGP
+        {"gfx936", {1024, 64ull * 1024}},   // DCU-BW: 64KB LDS per WGP
     };
     if (sto == Storage::GLOBAL) return 16ull * 1024 * 1024 * 1024;
     auto it = caps.find(arch);
