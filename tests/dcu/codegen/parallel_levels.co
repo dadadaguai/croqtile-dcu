@@ -1,0 +1,36 @@
+// RUN: choreo -es -t hip -arch=gfx936 %s 2>&1 | FileCheck %s
+
+__co__ s32 [128] block_thread(s32 [128] a) {
+  s32[a.span] out;
+  parallel p by 2 : block {
+    parallel t by 64 : thread {
+      out.at(p * 64 + t) = a.at(p * 64 + t) + 1;
+    }
+  }
+  return out;
+}
+
+// CHECK: __global__ void __choreo_device_block_thread
+// CHECK: __vid_bid_x = blockIdx.x
+// CHECK: __vid_tid_x = threadIdx.x
+// CHECK: dim3 __grid(2, 1, 1)
+// CHECK: dim3 __block(64, 1, 1)
+
+__co__ s32 [128] group_thread(s32 [128] a) {
+  s32[a.span] out;
+  parallel p by 2 : block {
+    parallel g by 2 : group {
+      parallel t by 32 : thread {
+        out.at(p * 64 + g * 32 + t) = a.at(p * 64 + g * 32 + t) + 1;
+      }
+    }
+  }
+  return out;
+}
+
+// CHECK: __global__ void __choreo_device_group_thread
+// CHECK: __vid_bid_x = blockIdx.x
+// CHECK: __vid_gid_x = threadIdx.x / 32
+// CHECK: __vid_tid_x = threadIdx.x % 32
+// CHECK: dim3 __grid(2, 1, 1)
+// CHECK: dim3 __block(64, 1, 1)

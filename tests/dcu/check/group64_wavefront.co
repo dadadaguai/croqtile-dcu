@@ -1,0 +1,16 @@
+// Known limitation: gfx936 hardware wavefront is 64, while the HIP target
+// currently models a group as 32 lanes. A 64-thread group is rejected with a
+// wavefront-size diagnostic until the target models wavefront 64.
+// RUN: not choreo -es -t hip -arch=gfx936 %s 2>&1 | FileCheck %s
+
+__co__ s32 [64] group64_add(s32 [64] a, s32 [64] b) {
+  s32[a.span] out;
+  parallel g by 1 : group {
+    parallel t by 64 : thread {
+      out.at(t) = a.at(t) + b.at(t);
+    }
+  }
+  return out;
+}
+
+// CHECK: total thread dimension must equal 32

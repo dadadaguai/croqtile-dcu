@@ -1,0 +1,29 @@
+// RUN: choreo -es -t hip -arch=gfx936 %s 2>&1 | FileCheck %s
+
+__co__ s32 [64] shared_wave(s32 [64] a) {
+  s32[a.span] out;
+  parallel p by 64 : thread {
+    shared s32 [64] s;
+    s.at(p) = a.at(p);
+    sync.barrier : thread;
+    out.at(p) = s.at(63 - p);
+  }
+  return out;
+}
+
+// CHECK: __global__ void __choreo_device_shared_wave
+// CHECK: __shared__ int
+// CHECK: __builtin_amdgcn_wave_barrier()
+
+__co__ void block_barrier(s32 [128] a) {
+  parallel p by 128 : thread {
+    shared s32 [128] s;
+    s.at(p) = a.at(p);
+    sync.barrier : block;
+    a.at(p) = s.at(127 - p);
+  }
+}
+
+// CHECK: __global__ void __choreo_device_block_barrier
+// CHECK: __shared__ int
+// CHECK: __syncthreads()

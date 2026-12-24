@@ -1,0 +1,82 @@
+// REQUIRES: TARGET-DCU
+// RUN: choreo -gs %target %dcu_arch %s | bash -s -- --execute | FileCheck --match-full-lines %s
+
+__co__ auto tiled_copy_chunkat(s32 [128, 64] input) {
+  s32[input.span] output;
+
+  parallel p by 4 : block
+    parallel q by 64 : thread {
+      shared s32 [32, 64] tile;
+      dma.copy input.chunkat(p, _) => tile;
+      dma.copy tile => output.chunkat(p, _);
+    }
+
+  return output;
+}
+
+__co__ auto tiled_copy_view_from(s32 [64, 32] input) {
+  s32[input.span] output;
+
+  parallel p by 4 : block
+    parallel q by 32 : thread {
+      shared s32 [16, 32] tile;
+      dma.copy input.view(16, 32).from(p * 16, 0) => tile;
+      dma.copy tile => output.view(16, 32).from(p * 16, 0);
+    }
+
+  return output;
+}
+
+__co__ auto tiled_transp(s32 [16, 16] input) {
+  s32[16, 16] output;
+
+  parallel p by 1 : block
+    parallel q by 32 : thread {
+      dma.transp<1, 0> input => output;
+    }
+
+  return output;
+}
+
+int main() {
+  {
+    auto a = choreo::make_spandata<choreo::s32>(128, 64);
+    for (int i = 0; i < 128; ++i)
+      for (int j = 0; j < 64; ++j)
+        a[i][j] = i * 64 + j;
+    auto r = tiled_copy_chunkat(a.view());
+    for (int i = 0; i < 128; ++i)
+      for (int j = 0; j < 64; ++j)
+        choreo::choreo_assert(a[i][j] == r[i][j], "tiled_copy_chunkat mismatch");
+    std::cout << "Test tiled_copy_chunkat Passed" << std::endl;
+  }
+
+  {
+    auto a = choreo::make_spandata<choreo::s32>(64, 32);
+    for (int i = 0; i < 64; ++i)
+      for (int j = 0; j < 32; ++j)
+        a[i][j] = i * 32 + j;
+    auto r = tiled_copy_view_from(a.view());
+    for (int i = 0; i < 64; ++i)
+      for (int j = 0; j < 32; ++j)
+        choreo::choreo_assert(a[i][j] == r[i][j],
+                              "tiled_copy_view_from mismatch");
+    std::cout << "Test tiled_copy_view_from Passed" << std::endl;
+  }
+
+  {
+    auto a = choreo::make_spandata<choreo::s32>(16, 16);
+    for (int i = 0; i < 16; ++i)
+      for (int j = 0; j < 16; ++j)
+        a[i][j] = i * 100 + j;
+    auto r = tiled_transp(a.view());
+    for (int i = 0; i < 16; ++i)
+      for (int j = 0; j < 16; ++j)
+        choreo::choreo_assert(r[j][i] == a[i][j], "tiled_transp mismatch");
+    std::cout << "Test tiled_transp Passed" << std::endl;
+  }
+}
+
+// CHECK: Test tiled_copy_chunkat Passed
+// CHECK: Test tiled_copy_view_from Passed
+// CHECK: Test tiled_transp Passed

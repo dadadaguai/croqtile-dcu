@@ -1,0 +1,27 @@
+// RUN: choreo -es -t hip -arch=gfx936 %s 2>&1 | FileCheck %s
+
+__co__ void atomic_shared(s32 [64] a) {
+  parallel p by 64 : thread {
+    shared s32 [64] s;
+    s.at(p) = a.at(p);
+    sync.barrier : thread;
+    __atomic_add(s.at(p), 1);
+    __atomic_min(s.at(p), a.at(p));
+  }
+}
+
+// CHECK: __global__ void __choreo_device_atomic_shared
+// CHECK: atomicAdd(&(
+// CHECK: atomicMin(&(
+
+__co__ void arith_builtins(f32 [64] a) {
+  f32 [64] output;
+  parallel p by 64 : thread {
+    output.at(p) = __sqrt(a.at(p)) + __sin(a.at(p)) + __cos(a.at(p));
+  }
+}
+
+// CHECK: __global__ void __choreo_device_arith_builtins
+// CHECK: sqrtf(
+// CHECK: sinf(
+// CHECK: cosf(

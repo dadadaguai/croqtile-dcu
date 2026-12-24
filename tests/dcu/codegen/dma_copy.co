@@ -1,0 +1,27 @@
+// RUN: choreo -es -t hip -arch=gfx936 %s 2>&1 | FileCheck %s
+
+__co__ auto dma_copy_basic(s32 [32, 32] input) {
+  s32[input.span] output;
+
+  parallel by 1, by 1 {
+    f = dma.copy input => shared;
+    dma.copy f.data => output;
+  }
+
+  return output;
+}
+
+// CHECK-LABEL: __global__ void __choreo_device_dma_copy_basic
+// CHECK: for (size_t __i = threadIdx.x; __i < {{.*}} / sizeof(int); __i += blockDim.x)
+// CHECK-NEXT: ((int*){{.*}})[__i] = ((int*)input)[__i]
+// CHECK: __syncthreads()
+// CHECK: for (size_t __i = threadIdx.x; __i < {{.*}} / sizeof(int); __i += blockDim.x)
+// CHECK: __syncthreads()
+// CHECK-LABEL: dma_copy_basic(
+// CHECK: hipMalloc(&input__device
+// CHECK: hipMemcpy(input__device, input.data()
+// CHECK: hipMalloc(&output__device
+// CHECK: __choreo_device_dma_copy_basic<<<
+// CHECK: hipDeviceSynchronize()
+// CHECK: hipMemcpy(output.data(), output__device
+// CHECK: hipFree(input__device)

@@ -1,0 +1,60 @@
+// REQUIRES: TARGET-DCU
+// RUN: choreo -gs %target %dcu_arch %s | bash -s -- --execute | FileCheck --match-full-lines %s
+
+__co__ s32 [128] group_add(s32 [128] a, s32 [128] b) {
+  s32[a.span] out;
+  parallel p by 2 : block {
+    parallel g by 2 : group {
+      parallel t by 32 : thread {
+        out.at(p * 64 + g * 32 + t) =
+            a.at(p * 64 + g * 32 + t) + b.at(p * 64 + g * 32 + t);
+      }
+    }
+  }
+  return out;
+}
+
+__co__ s32 [64] group_shared_reverse(s32 [64] a) {
+  s32[a.span] out;
+  parallel p by 1 : block {
+    parallel g by 2 : group {
+      parallel t by 32 : thread {
+        shared s32 [64] s;
+        s.at(g * 32 + t) = a.at(g * 32 + t);
+        sync.barrier : group;
+        out.at(g * 32 + t) = s.at(g * 32 + (31 - t));
+      }
+    }
+  }
+  return out;
+}
+
+int main() {
+  {
+    auto a = choreo::make_spandata<choreo::s32>(128);
+    auto b = choreo::make_spandata<choreo::s32>(128);
+    for (int i = 0; i < 128; ++i) {
+      a[i] = i;
+      b[i] = 1;
+    }
+    auto r = group_add(a.view(), b.view());
+    for (int i = 0; i < 128; ++i)
+      choreo::choreo_assert(r[i] == i + 1, "group_add mismatch");
+    std::cout << "Test group_add Passed" << std::endl;
+  }
+
+  {
+    auto a = choreo::make_spandata<choreo::s32>(64);
+    for (int i = 0; i < 64; ++i)
+      a[i] = i;
+    auto r = group_shared_reverse(a.view());
+    for (int i = 0; i < 64; ++i) {
+      int expect = (i / 32) * 32 + (31 - (i % 32));
+      choreo::choreo_assert(r[i] == expect, "group_shared_reverse mismatch");
+    }
+    std::cout << "Test group_shared_reverse Passed" << std::endl;
+  }
+}
+
+// CHECK: Test group_add Passed
+// CHECK: Test group_shared_reverse Passed

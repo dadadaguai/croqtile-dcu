@@ -1,0 +1,72 @@
+// REQUIRES: TARGET-DCU
+// RUN: choreo -gs %target %dcu_arch %s | bash -s -- --execute | FileCheck --match-full-lines %s
+
+__co__ s32 [128] block_thread_add(s32 [128] a, s32 [128] b) {
+  s32[a.span] out;
+  parallel p by 2 : block {
+    parallel t by 64 : thread {
+      out.at(p * 64 + t) = a.at(p * 64 + t) + b.at(p * 64 + t);
+    }
+  }
+  return out;
+}
+
+__co__ s32 [4, 32] block_thread_2d(s32 [4, 32] a) {
+  s32[a.span] out;
+  parallel p by 4 : block {
+    parallel q by 32 : thread {
+      out.at(p, q) = a.at(p, q) * 2;
+    }
+  }
+  return out;
+}
+
+__co__ s32 [32] thread_tuple_2d(s32 [32] a) {
+  s32[a.span] out;
+  parallel {x, y} by [4, 8] : thread {
+    out.at(x * 8 + y) = a.at(x * 8 + y) + 1;
+  }
+  return out;
+}
+
+int main() {
+  {
+    auto a = choreo::make_spandata<choreo::s32>(128);
+    auto b = choreo::make_spandata<choreo::s32>(128);
+    for (int i = 0; i < 128; ++i) {
+      a[i] = i;
+      b[i] = 10;
+    }
+    auto r = block_thread_add(a.view(), b.view());
+    for (int i = 0; i < 128; ++i)
+      choreo::choreo_assert(r[i] == i + 10, "block_thread_add mismatch");
+    std::cout << "Test block_thread_add Passed" << std::endl;
+  }
+
+  {
+    auto a = choreo::make_spandata<choreo::s32>(4, 32);
+    for (int i = 0; i < 4; ++i)
+      for (int j = 0; j < 32; ++j)
+        a[i][j] = i * 32 + j;
+    auto r = block_thread_2d(a.view());
+    for (int i = 0; i < 4; ++i)
+      for (int j = 0; j < 32; ++j)
+        choreo::choreo_assert(r[i][j] == (i * 32 + j) * 2,
+                              "block_thread_2d mismatch");
+    std::cout << "Test block_thread_2d Passed" << std::endl;
+  }
+
+  {
+    auto a = choreo::make_spandata<choreo::s32>(32);
+    for (int i = 0; i < 32; ++i)
+      a[i] = i * 3;
+    auto r = thread_tuple_2d(a.view());
+    for (int i = 0; i < 32; ++i)
+      choreo::choreo_assert(r[i] == i * 3 + 1, "thread_tuple_2d mismatch");
+    std::cout << "Test thread_tuple_2d Passed" << std::endl;
+  }
+}
+
+// CHECK: Test block_thread_add Passed
+// CHECK: Test block_thread_2d Passed
+// CHECK: Test thread_tuple_2d Passed

@@ -1,0 +1,50 @@
+// REQUIRES: TARGET-DCU
+// RUN: choreo -gs %target %dcu_arch %s | bash -s -- --execute | FileCheck --match-full-lines %s
+
+__co__ s32 [64] shared_reverse_thread(s32 [64] a) {
+  s32[a.span] out;
+  parallel p by 64 : thread {
+    shared s32 [64] s;
+    s.at(p) = a.at(p);
+    sync.barrier : thread;
+    out.at(p) = s.at(63 - p);
+  }
+  return out;
+}
+
+__co__ s32 [128] shared_reverse_block(s32 [128] a) {
+  s32[a.span] out;
+  parallel p by 128 : thread {
+    shared s32 [128] s;
+    s.at(p) = a.at(p);
+    sync.barrier : block;
+    out.at(p) = s.at(127 - p);
+  }
+  return out;
+}
+
+int main() {
+  {
+    auto a = choreo::make_spandata<choreo::s32>(64);
+    for (int i = 0; i < 64; ++i)
+      a[i] = i;
+    auto r = shared_reverse_thread(a.view());
+    for (int i = 0; i < 64; ++i)
+      choreo::choreo_assert(r[i] == 63 - i, "shared_reverse_thread mismatch");
+    std::cout << "Test shared_reverse_thread Passed" << std::endl;
+  }
+
+  {
+    auto a = choreo::make_spandata<choreo::s32>(128);
+    for (int i = 0; i < 128; ++i)
+      a[i] = i * 2;
+    auto r = shared_reverse_block(a.view());
+    for (int i = 0; i < 128; ++i)
+      choreo::choreo_assert(r[i] == (127 - i) * 2,
+                            "shared_reverse_block mismatch");
+    std::cout << "Test shared_reverse_block Passed" << std::endl;
+  }
+}
+
+// CHECK: Test shared_reverse_thread Passed
+// CHECK: Test shared_reverse_block Passed

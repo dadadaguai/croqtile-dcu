@@ -1,0 +1,49 @@
+// REQUIRES: TARGET-DCU
+// RUN: choreo -gs %target %dcu_arch %s | bash -s -- --execute | FileCheck --match-full-lines %s
+
+__co__ s32 [128] add_1d(s32 [128] a, s32 [128] b) {
+  s32[a.span] out;
+  parallel i by 128
+    out.at(i) = a.at(i) + b.at(i);
+  return out;
+}
+
+__co__ s32 [6, 64] add_2d(s32 [6, 64] a, s32 [6, 64] b) {
+  s32[a.span] out;
+  parallel p by 6, q by 64
+    out.at(p, q) = a.at(p, q) + b.at(p, q);
+  return out;
+}
+
+int main() {
+  {
+    auto a = choreo::make_spandata<choreo::s32>(128);
+    auto b = choreo::make_spandata<choreo::s32>(128);
+    for (int i = 0; i < 128; ++i) {
+      a[i] = i;
+      b[i] = 2;
+    }
+    auto r = add_1d(a.view(), b.view());
+    for (int i = 0; i < 128; ++i)
+      choreo::choreo_assert(r[i] == i + 2, "add_1d mismatch");
+    std::cout << "Test add_1d Passed" << std::endl;
+  }
+
+  {
+    auto a = choreo::make_spandata<choreo::s32>(6, 64);
+    auto b = choreo::make_spandata<choreo::s32>(6, 64);
+    for (int i = 0; i < 6; ++i)
+      for (int j = 0; j < 64; ++j) {
+        a[i][j] = i * 64 + j;
+        b[i][j] = 3;
+      }
+    auto r = add_2d(a.view(), b.view());
+    for (int i = 0; i < 6; ++i)
+      for (int j = 0; j < 64; ++j)
+        choreo::choreo_assert(r[i][j] == i * 64 + j + 3, "add_2d mismatch");
+    std::cout << "Test add_2d Passed" << std::endl;
+  }
+}
+
+// CHECK: Test add_1d Passed
+// CHECK: Test add_2d Passed
