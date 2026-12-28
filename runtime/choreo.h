@@ -385,16 +385,29 @@ __co_any__ inline size_t span_size(const mdspan<Rank>& s) {
 
 namespace {
 
+template <size_t Rank>
+__co_any__ inline mdspan<Rank> dense_strides_of(const mdspan<Rank>& dims) {
+  mdspan<Rank> strides({1});
+  size_t acc = 1;
+  for (size_t i = Rank; i-- > 0;) {
+    strides[i] = acc;
+    acc *= dims[i];
+  }
+  return strides;
+}
+
 // For multi-dimensional array reference
 template <typename T, size_t N>
 class ArrayProxy {
   T* data;
   const mdspan<N>* dims;
+  const mdspan<N>* strides;
   size_t offset;
 
 public:
-  __co_any__ ArrayProxy(T* arr, const mdspan<N>& dimensions, size_t off)
-      : data(arr), dims(&dimensions), offset(off) {}
+  __co_any__ ArrayProxy(T* arr, const mdspan<N>& dimensions,
+                        const mdspan<N>& strd, size_t off)
+      : data(arr), dims(&dimensions), strides(&strd), offset(off) {}
 
   template <size_t M = N>
   typename std::enable_if<(M == 1),
@@ -406,7 +419,7 @@ public:
                   __LINE__);
 
     // Direct element access
-    return data[offset + (size_t)index];
+    return data[offset + (size_t)index * (*strides)[0]];
   }
 
   template <size_t M = N>
@@ -419,8 +432,10 @@ public:
     // Recurse with reduced dimensionality
     const auto& sub_dims =
         *reinterpret_cast<const mdspan<N - 1>*>(&((*dims)[1]));
-    return ArrayProxy<T, N - 1>(data, sub_dims,
-                                (offset + (size_t)index) * (*dims)[1]);
+    const auto& sub_strides =
+        *reinterpret_cast<const mdspan<N - 1>*>(&((*strides)[1]));
+    return ArrayProxy<T, N - 1>(data, sub_dims, sub_strides,
+                                offset + (size_t)index * (*strides)[0]);
   }
 };
 
@@ -600,17 +615,19 @@ verify_spmm_sampled(A& dense_lhs, B& rhs, C& res,
 }
 
 namespace utils {
-template <typename U>
-__co_host__ inline void fill_random(U* array, size_t N, U lb, U ub) {
+template <typename U, typename OffsetFn>
+__co_host__ inline void fill_random(U* array, size_t N, U lb, U ub,
+                                    OffsetFn&& offset) {
   std::random_device rd;
   std::mt19937 gen(rd());
+  auto assign = [&](size_t i, U value) { array[offset(i)] = value; };
 
   if constexpr (std::is_integral<U>::value) {
     std::uniform_int_distribution<U> dist(lb, ub);
-    std::generate_n(array, N, [&]() { return dist(gen); });
+    for (size_t i = 0; i < N; ++i) assign(i, dist(gen));
   } else if constexpr (std::is_floating_point<U>::value) {
     std::uniform_real_distribution<U> dist(lb, ub);
-    std::generate_n(array, N, [&]() { return dist(gen); });
+    for (size_t i = 0; i < N; ++i) assign(i, dist(gen));
   } else if constexpr (std::is_same<U, f16>::value ||
                        std::is_same<U, bf16>::value ||
 #ifdef __CHOREO_TARGET_NATIVE_TF32_SUPPORT__
@@ -629,7 +646,7 @@ __co_host__ inline void fill_random(U* array, size_t N, U lb, U ub) {
 #endif
                        false) {
     std::uniform_real_distribution<float> dist(to_f32(lb), to_f32(ub));
-    std::generate_n(array, N, [&]() { return U(dist(gen)); });
+    for (size_t i = 0; i < N; ++i) assign(i, U(dist(gen)));
   } else if constexpr (
 #ifdef __CHOREO_TARGET_NATIVE_SUB_BYTE_INTEGRAL_SUPPORT__
       std::is_same<U, uint4b_t>::value || std::is_same<U, uint6b_t>::value ||
@@ -639,10 +656,15 @@ __co_host__ inline void fill_random(U* array, size_t N, U lb, U ub) {
 #endif
       false) {
     std::uniform_int_distribution<int> dist((int)lb, (int)ub);
-    std::generate_n(array, N, [&]() { return U(dist(gen)); });
+    for (size_t i = 0; i < N; ++i) assign(i, U(dist(gen)));
   } else {
     static_assert(sizeof(U) == 0, "Unsupported type for fill_random.");
   }
+}
+
+template <typename U>
+__co_host__ inline void fill_random(U* array, size_t N, U lb, U ub) {
+  fill_random(array, N, lb, ub, [](size_t i) { return i; });
 }
 
 // Helper to check if a value is zero
@@ -770,18 +792,33 @@ class spanned_view {
   static_assert(Rank != 0, "unexpected 0-dims.");
   T* ptr = nullptr;
   const mdspan<Rank> dims;
+  mdspan<Rank> strd;
 
 public:
   __co_any__ explicit spanned_view(T* d, const mdspan<Rank>& s)
-      : ptr(d), dims(s) {}
+      : ptr(d), dims(s), strd(dense_strides_of(s)) {}
+  __co_any__ spanned_view(T* d, const mdspan<Rank>& s, const mdspan<Rank>& st)
+      : ptr(d), dims(s), strd(st) {}
 
   constexpr size_t rank() const { return Rank; }
   __co_any__ const mdspan<Rank>& shape() const { return dims; }
+  __co_any__ const mdspan<Rank>& stride() const { return strd; }
+  __co_any__ const mdspan<Rank>& strides() const { return strd; }
 
   __co_any__ size_t element_count() const { return span_size(dims); }
   __co_any__ size_t bytes() const { return element_count() * sizeof(T); }
   __co_any__ T* data() { return ptr; }
   __co_any__ T* data() const { return ptr; }
+
+  __co_any__ size_t flat_offset(size_t linear) const {
+    size_t off = 0;
+    for (size_t i = Rank; i-- > 0;) {
+      size_t coord = dims[i] ? (linear % dims[i]) : 0;
+      off += coord * strd[i];
+      linear = dims[i] ? (linear / dims[i]) : 0;
+    }
+    return off;
+  }
 
   // allow multi-dim-style access, be like: a[1][3]
   template <size_t M = Rank>
@@ -792,7 +829,7 @@ public:
     choreo_assert(index >= 0, "Index out of bounds", __FILE__, __LINE__);
     choreo_assert((size_t)index < dims[0], "Index out of bounds", __FILE__,
                   __LINE__);
-    return ptr[index];
+    return ptr[(size_t)index * strd[0]];
   }
 
   template <size_t M = Rank>
@@ -803,7 +840,10 @@ public:
                   __LINE__);
     const auto& sub_dims =
         *reinterpret_cast<const mdspan<Rank - 1>*>(&(dims[1]));
-    return ArrayProxy<T, Rank - 1>(ptr, sub_dims, (size_t)index * dims[1]);
+    const auto& sub_strides =
+        *reinterpret_cast<const mdspan<Rank - 1>*>(&(strd[1]));
+    return ArrayProxy<T, Rank - 1>(ptr, sub_dims, sub_strides,
+                                   (size_t)index * strd[0]);
   }
 
   __co_any__ friend bool operator==(const spanned_view& l,
@@ -811,14 +851,15 @@ public:
     if (l.dims != r.dims) return false;
 
     for (size_t i = 0; i < l.element_count(); ++i)
-      if (l.ptr[i] != r.ptr[i]) return false;
+      if (l.ptr[l.flat_offset(i)] != r.ptr[r.flat_offset(i)]) return false;
 
     return true;
   }
 
   template <typename U>
   __co_any__ void fill(U value) {
-    fill_n(this->data(), this->element_count(), static_cast<T>(value));
+    for (size_t i = 0; i < element_count(); ++i)
+      ptr[flat_offset(i)] = static_cast<T>(value);
   }
 
   // FP8-friendly fill: accepts float and converts for fp8 types.
@@ -826,17 +867,20 @@ public:
 #ifdef __CHOREO_TARGET_NATIVE_FP8_SUPPORT__
     if constexpr (std::is_same<T, f8_e4m3>::value ||
                   std::is_same<T, f8_e5m2>::value) {
-      fill_n(this->data(), this->element_count(), T(value));
+      for (size_t i = 0; i < element_count(); ++i)
+        ptr[flat_offset(i)] = T(value);
       return;
     }
 #endif
-    fill_n(this->data(), this->element_count(), static_cast<T>(value));
+    for (size_t i = 0; i < element_count(); ++i)
+      ptr[flat_offset(i)] = static_cast<T>(value);
   }
 
   template <typename U>
   __co_host__ void fill_random(U lb, U ub) {
-    utils::fill_random(this->data(), this->element_count(), static_cast<T>(lb),
-                       static_cast<T>(ub));
+    utils::fill_random(ptr, element_count(), static_cast<T>(lb),
+                       static_cast<T>(ub),
+                       [this](size_t i) { return flat_offset(i); });
   }
 
   // FP8-friendly random fill with float bounds.
@@ -844,12 +888,14 @@ public:
 #ifdef __CHOREO_TARGET_NATIVE_FP8_SUPPORT__
     if constexpr (std::is_same<T, f8_e4m3>::value ||
                   std::is_same<T, f8_e5m2>::value) {
-      utils::fill_random(this->data(), this->element_count(), T(lb), T(ub));
+      utils::fill_random(ptr, element_count(), T(lb), T(ub),
+                         [this](size_t i) { return flat_offset(i); });
       return;
     }
 #endif
-    utils::fill_random(this->data(), this->element_count(), static_cast<T>(lb),
-                       static_cast<T>(ub));
+    utils::fill_random(ptr, element_count(), static_cast<T>(lb),
+                       static_cast<T>(ub),
+                       [this](size_t i) { return flat_offset(i); });
   }
 };
 
@@ -868,18 +914,22 @@ public:
 private:
   unique_ptr_t ptr = nullptr; // this is used as the output
   mdspan<Rank> dims;
+  mdspan<Rank> strd;
 
 public:
   explicit spanned_data(unique_ptr_t&& raw, const mdspan<Rank>& s)
-      : ptr(std::move(raw)), dims(s) {}
+      : ptr(std::move(raw)), dims(s), strd(dense_strides_of(s)) {}
 
   spanned_data(const spanned_data&) = delete; // move only
   spanned_data& operator=(const spanned_data&) = delete;
 
-  spanned_data(spanned_data&& sd) : ptr(std::move(sd.ptr)), dims(sd.dims) {}
+  spanned_data(spanned_data&& sd)
+      : ptr(std::move(sd.ptr)), dims(sd.dims), strd(sd.strd) {}
 
   constexpr size_t rank() const { return Rank; }
   const mdspan<Rank>& shape() const { return dims; }
+  const mdspan<Rank>& stride() const { return strd; }
+  const mdspan<Rank>& strides() const { return strd; }
 
   size_t element_count() const { return span_size(dims); }
   size_t bytes() const { return element_count() * sizeof(T); }
@@ -905,8 +955,10 @@ public:
                   __LINE__);
     const auto& sub_dims =
         *reinterpret_cast<const mdspan<Rank - 1>*>(&(dims[1]));
-    return ArrayProxy<T, Rank - 1>(ptr.get(), sub_dims,
-                                   (size_t)index * dims[1]);
+    const auto& sub_strides =
+        *reinterpret_cast<const mdspan<Rank - 1>*>(&(strd[1]));
+    return ArrayProxy<T, Rank - 1>(ptr.get(), sub_dims, sub_strides,
+                                   (size_t)index * strd[0]);
   }
 
   friend bool operator==(const spanned_data& l, const spanned_data& r) {
@@ -954,7 +1006,7 @@ public:
   }
 
   __co_host__ spanned_view<T, Rank> view() {
-    return spanned_view<T, Rank>(data(), dims);
+    return spanned_view<T, Rank>(data(), dims, strd);
   }
 };
 
@@ -963,12 +1015,137 @@ __co_any__ mdspan<Rank> make_mdspan(const std::initializer_list<size_t>& init) {
   return mdspan<Rank>(init);
 }
 
+template <size_t Rank>
+__co_any__ mdspan<Rank> make_strides(std::initializer_list<size_t> init) {
+  return mdspan<Rank>(init);
+}
+
+// Build a spanned view with explicit logical shape and element strides.
+template <size_t Rank, typename T>
+__co_any__ spanned_view<T, Rank>
+make_strided_spanview(T* ptr, std::initializer_list<size_t> shape,
+                      std::initializer_list<size_t> strides) {
+  return spanned_view<T, Rank>(ptr, make_mdspan<Rank>(shape),
+                               make_strides<Rank>(strides));
+}
+
+template <size_t Rank, typename T>
+__co_any__ spanned_view<typename std::remove_const<T>::type, Rank>
+make_strided_spanview(const T* ptr, std::initializer_list<size_t> shape,
+                      std::initializer_list<size_t> strides) {
+  using U = typename std::remove_const<T>::type;
+  return spanned_view<U, Rank>(const_cast<U*>(ptr), make_mdspan<Rank>(shape),
+                               make_strides<Rank>(strides));
+}
+
+template <typename T, size_t Rank>
+__co_any__ spanned_view<typename std::remove_const<T>::type, Rank>
+make_strided_spanview(T* ptr, std::initializer_list<size_t> shape,
+                      std::initializer_list<size_t> strides) {
+  using U = typename std::remove_const<T>::type;
+  return spanned_view<U, Rank>(const_cast<U*>(ptr), make_mdspan<Rank>(shape),
+                               make_strides<Rank>(strides));
+}
+
+template <size_t Rank, typename T>
+__co_any__ spanned_view<typename std::remove_const<T>::type, Rank>
+make_strided_spanview(void* ptr, std::initializer_list<size_t> shape,
+                      std::initializer_list<size_t> strides) {
+  static_assert(!std::is_void<T>::value, "T must not be void");
+  using U = typename std::remove_const<T>::type;
+  return spanned_view<U, Rank>(reinterpret_cast<U*>(ptr),
+                               make_mdspan<Rank>(shape),
+                               make_strides<Rank>(strides));
+}
+
+template <size_t Rank, typename T>
+__co_any__ spanned_view<typename std::remove_const<T>::type, Rank>
+make_strided_spanview(const void* ptr, std::initializer_list<size_t> shape,
+                      std::initializer_list<size_t> strides) {
+  static_assert(!std::is_void<T>::value, "T must not be void");
+  using U = typename std::remove_const<T>::type;
+  return spanned_view<U, Rank>(const_cast<U*>(reinterpret_cast<const U*>(ptr)),
+                               make_mdspan<Rank>(shape),
+                               make_strides<Rank>(strides));
+}
+
+template <typename T, size_t Rank>
+__co_any__ spanned_view<typename std::remove_const<T>::type, Rank>
+make_strided_spanview(void* ptr, std::initializer_list<size_t> shape,
+                      std::initializer_list<size_t> strides) {
+  static_assert(!std::is_void<T>::value, "T must not be void");
+  using U = typename std::remove_const<T>::type;
+  return spanned_view<U, Rank>(reinterpret_cast<U*>(ptr),
+                               make_mdspan<Rank>(shape),
+                               make_strides<Rank>(strides));
+}
+
+template <typename T, size_t Rank>
+__co_any__ spanned_view<typename std::remove_const<T>::type, Rank>
+make_strided_spanview(const void* ptr, std::initializer_list<size_t> shape,
+                      std::initializer_list<size_t> strides) {
+  static_assert(!std::is_void<T>::value, "T must not be void");
+  using U = typename std::remove_const<T>::type;
+  return spanned_view<U, Rank>(const_cast<U*>(reinterpret_cast<const U*>(ptr)),
+                               make_mdspan<Rank>(shape),
+                               make_strides<Rank>(strides));
+}
+
 // note: spanned_view does not invoke copy. Instead, it associates data with a
 // multi-dimension view of memory
 template <size_t Rank, typename T>
 __co_any__ spanned_view<T, Rank>
 make_spanview(T* ptr, std::initializer_list<size_t> init) {
   return spanned_view<T, Rank>(ptr, make_mdspan<Rank>(init));
+}
+
+template <size_t Rank, typename T>
+__co_any__ spanned_view<T, Rank>
+make_spanview(T* ptr, std::initializer_list<size_t> shape,
+              std::initializer_list<size_t> strides) {
+  return make_strided_spanview<Rank, T>(ptr, shape, strides);
+}
+
+template <typename T, size_t Rank>
+__co_any__ spanned_view<typename std::remove_const<T>::type, Rank>
+make_spanview(T* ptr, std::initializer_list<size_t> shape,
+              std::initializer_list<size_t> strides) {
+  return make_strided_spanview<T, Rank>(ptr, shape, strides);
+}
+
+template <size_t Rank, typename T>
+__co_any__ spanned_view<typename std::remove_const<T>::type, Rank>
+make_spanview(const T* ptr, std::initializer_list<size_t> shape,
+              std::initializer_list<size_t> strides) {
+  return make_strided_spanview<Rank, T>(ptr, shape, strides);
+}
+
+template <size_t Rank, typename T>
+__co_any__ spanned_view<typename std::remove_const<T>::type, Rank>
+make_spanview(void* ptr, std::initializer_list<size_t> shape,
+              std::initializer_list<size_t> strides) {
+  return make_strided_spanview<Rank, T>(ptr, shape, strides);
+}
+
+template <size_t Rank, typename T>
+__co_any__ spanned_view<typename std::remove_const<T>::type, Rank>
+make_spanview(const void* ptr, std::initializer_list<size_t> shape,
+              std::initializer_list<size_t> strides) {
+  return make_strided_spanview<Rank, T>(ptr, shape, strides);
+}
+
+template <typename T, size_t Rank>
+__co_any__ spanned_view<typename std::remove_const<T>::type, Rank>
+make_spanview(void* ptr, std::initializer_list<size_t> shape,
+              std::initializer_list<size_t> strides) {
+  return make_strided_spanview<T, Rank>(ptr, shape, strides);
+}
+
+template <typename T, size_t Rank>
+__co_any__ spanned_view<typename std::remove_const<T>::type, Rank>
+make_spanview(const void* ptr, std::initializer_list<size_t> shape,
+              std::initializer_list<size_t> strides) {
+  return make_strided_spanview<T, Rank>(ptr, shape, strides);
 }
 
 // remove const version
@@ -2600,7 +2777,7 @@ inline void __co_any__ croq_assert(bool p, const char* msg,
 }
 
 #if __has_include("choreo_vec.h")
-#include "choreo_vec.h"
+  #include "choreo_vec.h"
 #endif
 
 #endif // __CHOREO_H__

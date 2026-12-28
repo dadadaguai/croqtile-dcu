@@ -20,6 +20,14 @@ using namespace Choreo;
 
 namespace CoIR {
 
+/// Vector-typed AST nodes and CoIR vector ops are currently lowered only by
+/// the GPU backend. The other CoIR backends consume scalar IR, so the frontend
+/// must stay scalar for those targets even when a loop carries a vectorize
+/// hint.
+inline bool CoIRSupportsVectorCodegen() {
+  return CCtx().TargetName() == "gpu";
+}
+
 struct ASTCoIRGen : public CodeGenerator {
   bool suppress_output = false;
 
@@ -39,6 +47,20 @@ private:
   coir::TensorType LowerSpannedType(const ptr<SpannedType>& sty);
   coir::ParallelLevelAttr LowerParallelLevel(ParallelLevel pl);
   mlir::Value EmitSelect(AST::Select& select, llvm::StringRef valueSuffix = {});
+
+  bool CoIRSupportsExplicitVectors() const {
+    return CoIRSupportsVectorCodegen();
+  }
+  mlir::VectorType ToMLIRVectorType(const Choreo::VectorType& vty);
+  mlir::Value EmitVectorIndex(AST::VectorIndex& vi);
+  mlir::Value EmitVectorLoad(AST::VectorMemory& vm);
+  void EmitVectorStore(AST::VectorMemory& vm);
+  mlir::Value CastNumericValue(mlir::Location loc, mlir::Value value,
+                               BaseType fromBT, BaseType toBT);
+  mlir::Value BroadcastToVector(mlir::Location loc, mlir::Value value,
+                                mlir::VectorType vecTy);
+  mlir::Value MaterializeVectorOperand(mlir::Location loc, mlir::Value value,
+                                       mlir::VectorType vecTy);
 
   llvm::SmallVector<llvm::StringMap<mlir::Value>> value_stack;
   void PushScope() {
@@ -187,16 +209,8 @@ public:
   bool Visit(AST::NamedTypeDecl&) override { return true; }
   bool Visit(AST::IntTuple&) override { return true; }
   bool Visit(AST::DataAccess&) override { return true; }
-  bool Visit(AST::VectorIndex& n) override {
-    Error1(n.LOC(), "explicit vector syntax is not supported by the CoIR "
-                    "pipeline yet.");
-    return false;
-  }
-  bool Visit(AST::VectorMemory& n) override {
-    Error1(n.LOC(), "explicit vector syntax is not supported by the CoIR "
-                    "pipeline yet.");
-    return false;
-  }
+  bool Visit(AST::VectorIndex& n) override;
+  bool Visit(AST::VectorMemory& n) override;
   bool Visit(AST::IntIndex&) override { return true; }
   bool Visit(AST::DataType&) override { return true; }
   bool Visit(AST::Identifier&) override { return true; }

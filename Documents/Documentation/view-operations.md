@@ -96,6 +96,42 @@ The syntax `a.view(extents).from(offsets)`:
   view's current strides, independent of any explicit strides declared by the
   new `view`.
 
+A source span may itself be strided, for example a `global` parameter declared
+with explicit strides. The source coordinates stay logical coordinates and are
+converted with the declared strides:
+
+```choreo
+__co__ void foo(global f32 [M, H, D : ROW_STRIDE, HEAD_STRIDE, 1] g_q,
+                s32 row, s32 head) {
+  parallel p by 1 {
+    local f32 [GROUP_SIZE, D] tile;
+    dma.copy g_q.view(GROUP_SIZE, D : ROW_STRIDE, 1)
+        .from(row, head, 0) => tile;
+  }
+}
+```
+
+`view` may change rank, for example `3D -> 2D` or `2D -> 3D`. The
+`.from(...)` offsets remain coordinates in the source view and therefore keep
+the source rank. When `view` changes rank and omits strides, the new shape
+uses dense row-major strides; this default is only allowed when the source
+view is contiguous. If the source view is not contiguous (including a strided
+`global` source span), specify the output strides explicitly with
+`.view(shape : strides)`. `.sqz()` and `subspan` keep the source's physical
+strides, and source-coordinate window checks use those strides.
+
+The window is exact: the compiler never clips or pads a `view` automatically.
+For a same-rank view, every dimension must satisfy `offset_i >= 0`,
+`extent_i >= 0`, and `offset_i + extent_i <= source_extent_i`; an explicit
+stride must be positive. A view with explicit strides also checks that the
+last accessed physical offset stays within the source view's physical span. A
+rank-changing view checks the source offset coordinates, positive view strides,
+and physical span; first-phase checks do not verify logical point-set
+containment for a strided source. Out-of-bounds windows are compile errors
+when statically provable and runtime checks otherwise (controlled by `-rtc`).
+To copy a shorter valid prefix, use the same explicit extent on both sides or
+`dma.copy.zfill`; do not rely on a wider destination to clip the window.
+
 **Stride vs. step:** The strides here are memory-layout strides -- they describe how elements are laid out in the source buffer (i.e., how many elements to skip per step in each dimension). This is a low-level concept distinct from `subspan(...).step(...)`, which describes the spacing between adjacent tiles in a regular tiling.
 
 **`span_as` limitation:** `span_as` should only be applied to contiguous layout. When a DMA operand has a non-contiguous `span_as`, the compiler emits a warning only rather than rejecting it; such use remains unsupported and its layout must not be relied on.
@@ -104,7 +140,22 @@ The syntax `a.view(extents).from(offsets)`:
 
 ## `subspan(...).at(...)` -- Fixed Tile by Tile-Grid Index
 
-`subspan` specifies a fixed tile extent for each dimension; it does not require the dimension to divide evenly. `chunkat` derives the tile shape from loop bounds and accesses tiles in natural loop order. `subspan(...).at(...)` selects a tile by tile-grid index: each `.at(...)` coordinate is a tile index, and the element offset is `index * extent` per dimension (then projected through the source's physical strides). The tile does not have to correspond to a loop-variable iteration:
+`subspan` specifies a fixed tile extent for each dimension. `chunkat` derives the tile shape from loop bounds and accesses tiles in natural loop order. `subspan(...).at(...)` selects a tile by tile-grid index: each `.at(...)` coordinate is a tile index, and the element offset is `index * extent` per dimension (then projected through the source's physical strides). The tile does not have to correspond to a loop-variable iteration.
+
+The selected tile window must fit the source view exactly:
+`index_i * extent_i + extent_i <= source_extent_i`. Both `extent_i` and
+`index_i` must be nonnegative; statically provable violations are compile
+errors, while dynamic extents and indices become runtime checks. The compiler
+does not automatically clip a partial last tile. For a partial tail, compute
+the valid extent explicitly and use a `view(...).from(...)` window (or another
+matching window) instead of relying on `subspan` to shorten it.
+`subspan.step.at` retains its own documented tile-spacing behavior; its
+eventual replacement is tracked in the implementation plan TODO.
+
+`chunkat` uses integer division `tile_extent = source_extent / factor` (floor).
+It does not require the dimension to divide evenly, and any remainder is not
+covered by any tile; the user must handle the remainder with an explicit
+`view` window when needed.
 
 ```choreo
 __co__ auto foo(s32 [32, 18, 9] a) {

@@ -923,21 +923,30 @@ bool ShapeInference::Visit(AST::Parameter& n) {
     assert(isa<AST::MultiDimSpans>(n.type->mdspan_type.get()) &&
            "Invalid mdspan.");
     auto span = cast<AST::MultiDimSpans>(n.type->mdspan_type.get());
+    auto BuildSpannedType = [&](const Shape& shape) {
+      ValueList strides;
+      if (span->strides) {
+        auto strd_vns = vn.Flatten(GetValNo(*span->strides));
+        for (auto sv : strd_vns)
+          strides.push_back(vn.GenValueItemFromValueNumber(sv));
+      }
+      if (strides.size() != shape.Rank() || strides.empty())
+        strides = shape.GenDenseStrides();
+      return MakeSpannedType(n.type->base_type, shape, strides);
+    };
     if (span->list) {
       cur_mdspan_vn = GetValNo(*span->list);
       assert(cur_mdspan_vn.IsValid() && "unexpected value number for mdspan.");
 
       // Put alias names of mdspan into the value number table
       SymbolAliasNum(SSTab().ScopedName(n.sym->name + ".span"), cur_mdspan_vn);
-      SetNodeType(*n.type, MakeDenseSpannedType(n.type->base_type,
-                                                span->GetTypeDetail()));
+      SetNodeType(*n.type, BuildSpannedType(span->GetTypeDetail()));
     } else if (IsValidRank(span->Rank())) {
       cur_mdspan_vn = GetValNo(*span->list, VNKind::VNK_MDSPAN);
       assert(cur_mdspan_vn.IsValid() && "unexpected value number for mdspan.");
       // Put alias names of mdspan into the value number table
       SymbolAliasNum(SSTab().ScopedName(n.sym->name + ".span"), cur_mdspan_vn);
-      SetNodeType(*n.type, MakeDenseSpannedType(n.type->base_type,
-                                                span->GetTypeDetail()));
+      SetNodeType(*n.type, BuildSpannedType(span->GetTypeDetail()));
     } else {
       // the value number is unknown at compile time
       Error1(n.LOC(), "The type can not be inferred at compile time.");
@@ -1671,8 +1680,26 @@ bool ShapeInference::Visit(AST::ChunkAt& n) {
       auto off = view_op->GetOffsets();
       auto strd = view_op->GetStrides();
       sbs_vns = vn.Flatten(GetValNo(*sbs));
+      // `_` in a view shape stands for the parent dimension at that position.
+      // Resolve the synthetic placeholder here so later passes (DMA planning,
+      // runtime checks) never see the internal __choreo_parent_dim__ symbol.
+      for (size_t index = 0; index < sbs_vns.size(); ++index) {
+        auto sbi = vn.GenValueItemFromValueNumber(sbs_vns[index]);
+        if (STR(sbi) == "::__choreo_parent_dim__" && index < cur_vns.size())
+          sbs_vns[index] = cur_vns[index];
+      }
       if (strd) strd_vns = vn.Flatten(GetValNo(*strd));
       if (off) off_vns = vn.Flatten(GetValNo(*off));
+
+      if (strd && StaticFail(sbs_vns.size() != strd_vns.size())) {
+        Error1(strd->LOC(), "view shape rank (" +
+                                std::to_string(sbs_vns.size()) +
+                                ") must be consistent with stride count (" +
+                                std::to_string(strd_vns.size()) + ").");
+        // Keep the IR analyzable for the rest of the pass; the recorded
+        // error prevents code generation from running.
+        strd = nullptr;
+      }
 
       if (off) {
         if (StaticFail(cur_vns.size() != off_vns.size())) {
@@ -1693,6 +1720,7 @@ bool ShapeInference::Visit(AST::ChunkAt& n) {
       }
 
       // View replaces the current shape entirely (rank can change)
+      auto prev_vns = cur_vns;
       auto prev_strd = cur_strd;
       cur_vns = sbs_vns;
       auto bshape = GenShape(vn.MakePluralSign(cur_vns));
@@ -1700,10 +1728,34 @@ bool ShapeInference::Visit(AST::ChunkAt& n) {
         cur_strd.clear();
         for (auto stride_vn : strd_vns)
           cur_strd.push_back(vn.GenValueItemFromValueNumber(stride_vn));
-      } else if (prev_strd.size() == cur_vns.size())
+      } else if (prev_strd.size() == cur_vns.size()) {
         cur_strd = prev_strd;
-      else
+      } else {
+        // A rank-changing view with omitted strides defaults to dense
+        // row-major output. That is only a reinterpretation of the source
+        // layout when the source view is contiguous; otherwise the implicit
+        // default would silently drop the source pitches.
+        bool contiguous = prev_strd.size() == prev_vns.size();
+        if (contiguous) {
+          ValueItem expected = sbe::nu(1);
+          for (size_t i = prev_vns.size(); i-- > 0;) {
+            auto extent = vn.GenValueItemFromValueNumber(prev_vns[i]);
+            if (sbe::ceq(extent, sbe::nu(1))) continue;
+            if (!sbe::ceq(prev_strd[i], expected)) {
+              contiguous = false;
+              break;
+            }
+            expected = expected * extent;
+          }
+        }
+        if (!contiguous) {
+          Error1(op->LOC(),
+                 "rank-changing view requires explicit strides when the "
+                 "source view is not contiguous; specify "
+                 ".view(shape : strides).");
+        }
         cur_strd = bshape.GenDenseStrides();
+      }
       op->SetBlockShape(bshape);
       op->SetBlockStrides(cur_strd);
 

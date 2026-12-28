@@ -4,6 +4,7 @@
 #include "context.hpp"
 #include "hip_dma_plan.hpp"
 #include "options.hpp"
+#include "spanned_offset.hpp"
 #include "types.hpp"
 
 #include "choreo_header.inc"
@@ -767,14 +768,16 @@ void HIPCodeGen::EmitHostFuncDecl(std::ostringstream& os) {
   os << ")";
 }
 
-void HIPCodeGen::EmitHostRuntimeCheck() {
-  if (CCtx().DisableRuntimeCheck()) return;
+void HIPCodeGen::EmitHostRuntimeCheck(const location& func_loc) {
   if (cgi.ParameterCount(fname) == 0) return;
+  const bool emit_checks = !CCtx().DisableRuntimeCheck();
+  bool has_required_check = false;
 
   struct Entry {
     size_t para_ordinal;
     size_t dim;
     std::string elem_name;
+    bool is_stride;
   };
   std::map<std::string, std::vector<Entry>> ve_entries_map;
 
@@ -787,16 +790,39 @@ void HIPCodeGen::EmitHostRuntimeCheck() {
       for (auto vi : sty->GetShape().Value()) {
         auto elem_name = name + ".shape()[" + std::to_string(dim_count) + "]";
         if (auto vale = VIInt(vi)) {
-          hs << h_indent << "choreo::runtime_check(" << elem_name
-             << " == " << *vale;
-          hs << ", \"shape inconsistent on the " << Ordinal(host_pindex + 1)
-             << " parameter (\'" << name << "\', dim: " << dim_count
-             << "): expect: " << *vale << ", but got \" + std::to_string("
-             << elem_name << ") + \".\");\n";
+          has_required_check = true;
+          if (emit_checks) {
+            hs << h_indent << "choreo::runtime_check(" << elem_name
+               << " == " << *vale;
+            hs << ", \"shape inconsistent on the " << Ordinal(host_pindex + 1)
+               << " parameter (\'" << name << "\', dim: " << dim_count
+               << "): expect: " << *vale << ", but got \" + std::to_string("
+               << elem_name << ") + \".\");\n";
+          }
         } else if (auto vale = VISym(vi))
           ve_entries_map[*vale].push_back(
-              {host_pindex + 1, dim_count, elem_name});
+              {host_pindex + 1, dim_count, elem_name, false});
         dim_count++;
+      }
+      size_t stride_count = 0;
+      for (auto vi : sty->GetStrides()) {
+        if (auto vale = VISym(vi)) {
+          bool shape_symbol = false;
+          for (auto si : sty->GetShape().Value())
+            if (auto ssym = VISym(si); ssym && *ssym == *vale) {
+              shape_symbol = true;
+              break;
+            }
+          // Dense spans derive outer strides from extent symbols. Those are
+          // already covered by the shape checks; only check explicit stride
+          // symbols that are independent of this span's own shape.
+          if (!shape_symbol)
+            ve_entries_map[*vale].push_back(
+                {host_pindex + 1, stride_count,
+                 name + ".stride()[" + std::to_string(stride_count) + "]",
+                 true});
+        }
+        stride_count++;
       }
     }
     host_pindex++;
@@ -806,22 +832,57 @@ void HIPCodeGen::EmitHostRuntimeCheck() {
     for (size_t i = 1; i < entries.size(); ++i) {
       auto& entry0 = entries[i - 1];
       auto& entry1 = entries[i];
-      hs << h_indent << "choreo::runtime_check(" << entry0.elem_name
-         << " == " << entry1.elem_name;
-      hs << ", \"The shapes of the " << Ordinal(entry0.para_ordinal)
-         << " parameter (dim: " << entry0.dim << ") and the "
-         << Ordinal(entry1.para_ordinal) << " parameter (dim: " << entry1.dim
-         << ") are inconsistent.\");\n";
+      has_required_check = true;
+      if (emit_checks) {
+        hs << h_indent << "choreo::runtime_check(" << entry0.elem_name
+           << " == " << entry1.elem_name;
+        if (!entry0.is_stride && !entry1.is_stride) {
+          hs << ", \"The shapes of the " << Ordinal(entry0.para_ordinal)
+             << " parameter (dim: " << entry0.dim << ") and the "
+             << Ordinal(entry1.para_ordinal)
+             << " parameter (dim: " << entry1.dim
+             << ") are inconsistent.\");\n";
+        } else if (entry0.is_stride && entry1.is_stride) {
+          hs << ", \"The strides of the " << Ordinal(entry0.para_ordinal)
+             << " parameter (dim: " << entry0.dim << ") and the "
+             << Ordinal(entry1.para_ordinal)
+             << " parameter (dim: " << entry1.dim
+             << ") are inconsistent.\");\n";
+        } else {
+          hs << ", \"The shape and stride of the "
+             << Ordinal(entry0.para_ordinal)
+             << " parameter (dim: " << entry0.dim << ") and the "
+             << Ordinal(entry1.para_ordinal)
+             << " parameter (dim: " << entry1.dim
+             << ") are inconsistent.\");\n";
+        }
+      }
     }
   }
 
-  hs << "\n";
+  if (emit_checks) hs << "\n";
 
   for (const auto& rc : FCtx(fname).GetRtChecks()) {
-    hs << h_indent << "choreo::runtime_check(" << ValueSTR(sbe::sym(rc.lhs))
-       << " " << rc.op << " " << ValueSTR(sbe::sym(rc.rhs)) << ", \""
-       << rc.message << ", " << rc.loc << "\");\n";
+    has_required_check = true;
+    if (emit_checks) {
+      hs << h_indent << "choreo::runtime_check(" << ValueSTR(sbe::sym(rc.lhs))
+         << " " << rc.op << " " << ValueSTR(sbe::sym(rc.rhs)) << ", \""
+         << rc.message << ", " << rc.loc << "\");\n";
+    }
   }
+
+  for (const auto& ar : FCtx(fname).GetAssertions(AssessType::ENTRY)) {
+    if (!ar.enabled) continue;
+    has_required_check = true;
+    if (emit_checks) {
+      hs << h_indent << "choreo::runtime_check(" << ValueSTR(ar.expr, true)
+         << ", \"" << ar.message << ", " << ar.loc << "\");\n";
+    }
+  }
+  if (!emit_checks && has_required_check)
+    ReportSkippedRuntimeCheck(
+        func_loc,
+        "host parameter shape or consistency runtime checks are required");
 }
 
 bool HIPCodeGen::Visit(AST::FunctionDecl& n) {
@@ -841,6 +902,18 @@ bool HIPCodeGen::Visit(AST::FunctionDecl& n) {
         }
       }
       dim_index++;
+    }
+    size_t stride_index = 0;
+    for (auto vi : sty->GetStrides()) {
+      if (auto vale = VISym(vi)) {
+        auto stride_expr =
+            hp_name + ".stride()[" + std::to_string(stride_index) + "]";
+        if (symbolic_dimensions.count(*vale) == 0) {
+          symbolic_dimensions[*vale] = {stride_expr, hp_index, stride_index};
+          ssm.MapDeviceSymbolIfNotExist(*vale, UnScopedName(*vale));
+        }
+      }
+      stride_index++;
     }
   };
 
@@ -874,7 +947,7 @@ bool HIPCodeGen::Visit(AST::FunctionDecl& n) {
     ssm.MapHostSymbol(item.first, UnScopedName(item.first));
   }
 
-  EmitHostRuntimeCheck();
+  EmitHostRuntimeCheck(n.LOC());
 
   if (NeedDeviceFunc()) {
     for (auto& item : GetChoreoFuncIns(cgi)) {
@@ -980,11 +1053,11 @@ bool HIPCodeGen::Visit(AST::ParallelBy& n) {
   auto bdim_str = [&]() -> std::string {
     auto gc = lc.group_count;
     auto tc = lc.thread_count;
-    auto prod_x = gc.x * tc.x;
-    auto prod_y = gc.y * tc.y;
-    auto prod_z = gc.z * tc.z;
-    return "dim3(" + vi_str(prod_x) + ", " + vi_str(prod_y) + ", " +
-           vi_str(prod_z) + ")";
+    // The device side derives virtual thread/group indices from a flat
+    // threadIdx.x (see EmitDeviceVirtualIndices), so flatten all group and
+    // thread dimensions into blockDim.x.
+    auto thr_total = gc.x * gc.y * gc.z * tc.x * tc.y * tc.z;
+    return "dim3(" + vi_str(thr_total) + ", 1, 1)";
   }();
 
   ds << "\n__global__ ";
@@ -1035,6 +1108,12 @@ bool HIPCodeGen::Visit(AST::ParallelBy& n) {
     }
     first = false;
   }
+  for (auto& item : symbolic_dimensions) {
+    if (!first) ds << ", ";
+    ds << "unsigned " << UnScopedName(item.first);
+    ssm.MapDeviceSymbolIfNotExist(item.first, UnScopedName(item.first));
+    first = false;
+  }
   ds << ") {\n";
   IncrDeviceIndent();
 
@@ -1046,6 +1125,11 @@ bool HIPCodeGen::Visit(AST::ParallelBy& n) {
 
   if (n.IsCooperative()) {
     // Emit hipLaunchCooperativeKernel with args array.
+    size_t sym_idx = 0;
+    for (auto& item : symbolic_dimensions) {
+      hs << h_indent << "unsigned __hip_symarg" << sym_idx++ << " = "
+         << UnScopedName(item.first) << ";\n";
+    }
     hs << h_indent << "void* __" << fname << "_coop_args[] = {";
     first = true;
     for (auto& item : cgi.GetDeviceAllIns(fname)) {
@@ -1057,6 +1141,13 @@ bool HIPCodeGen::Visit(AST::ParallelBy& n) {
       } else {
         hs << "(void*)&" << ssm.HostName(item.name);
       }
+      first = false;
+    }
+    sym_idx = 0;
+    for (const auto& item : symbolic_dimensions) {
+      (void)item;
+      if (!first) hs << ", ";
+      hs << "(void*)&__hip_symarg" << sym_idx++;
       first = false;
     }
     hs << "};\n";
@@ -1077,6 +1168,11 @@ bool HIPCodeGen::Visit(AST::ParallelBy& n) {
       } else {
         hs << ssm.HostName(item.name);
       }
+      first = false;
+    }
+    for (auto& item : symbolic_dimensions) {
+      if (!first) hs << ", ";
+      hs << UnScopedName(item.first);
       first = false;
     }
     hs << ");\n";
@@ -1249,7 +1345,7 @@ bool HIPCodeGen::Visit(AST::DMA& n) {
   } else if (dec->IsTranspose()) {
     EmitDMATranspose(n, *dec, from_expr, to_expr, from_sty, to_sty);
   } else {
-    EmitDMACopy(*dec, from_expr, to_expr, to_sty);
+    EmitDMACopy(*dec, n.GetLevel(), from_expr, to_expr, from_sty, to_sty);
   }
 
   if (!is_async) ds << d_indent << "__syncthreads();\n";
@@ -1257,17 +1353,97 @@ bool HIPCodeGen::Visit(AST::DMA& n) {
   return true;
 }
 
+// A block/group copy is fulfilled cooperatively by the whole block, so every
+// thread walks the transfer with a block-wide stride. A thread-level copy is
+// per-lane data: each lane copies its own slice without striding the block.
+void HIPCodeGen::EmitDMALoopHeader(ParallelLevel level,
+                                   const std::string& count_expr) {
+  bool per_lane = (level == ParallelLevel::THREAD);
+  ds << d_indent << "for (size_t __i = " << (per_lane ? "0" : "threadIdx.x")
+     << "; __i < " << count_expr << "; "
+     << (per_lane ? "++__i" : "__i += blockDim.x") << ") {\n";
+}
+
 void HIPCodeGen::EmitDMACopy(const HIPDMALoweringDecision& dec,
-                             const std::string& from_expr,
+                             ParallelLevel level, const std::string& from_expr,
                              const std::string& to_expr,
+                             const ptr<SpannedType>& from_sty,
                              const ptr<SpannedType>& to_sty) {
   auto bt_name = HIPNameBaseType(dec.elem_type);
-  auto size_expr = UnScopedSizeExpr(*to_sty);
-  ds << d_indent << "for (size_t __i = threadIdx.x; __i < " << size_expr
-     << " / sizeof(" << bt_name << "); __i += blockDim.x) {\n";
-  ds << d_indent << "  ((" << bt_name << "*)" << to_expr << ")[__i] = "
-     << "((" << bt_name << "*)" << from_expr << ")[__i];\n";
-  ds << d_indent << "}\n";
+  auto to_size_expr = UnScopedSizeExpr(*to_sty);
+  auto from_size_expr = UnScopedSizeExpr(*from_sty);
+  const auto from_shape = from_sty->GetShape();
+  const auto to_shape = to_sty->GetShape();
+  const auto& from_strides = from_sty->GetStrides();
+  const auto& to_strides = to_sty->GetStrides();
+  const bool dense = from_shape.Rank() == to_shape.Rank() &&
+                     IsFlatContiguousLayout(from_shape, from_strides) &&
+                     IsFlatContiguousLayout(to_shape, to_strides);
+
+  auto EmitStridedCopyLoop = [&](const Shape& shape,
+                                 const ValueList& dest_strides,
+                                 bool zero = false) {
+    EmitDMALoopHeader(level, ValueSTR(shape.ElementCountValue()));
+    ds << d_indent << "  size_t __rem = __i;\n";
+    for (size_t d = 0; d < shape.Rank(); ++d) {
+      if (d + 1 < shape.Rank()) {
+        std::string divisor = ValueSTR(shape.ValueAt(d + 1));
+        for (size_t k = d + 2; k < shape.Rank(); ++k)
+          divisor = "(" + divisor + " * " + ValueSTR(shape.ValueAt(k)) + ")";
+        ds << d_indent << "  size_t __d" << d << " = __rem / (" << divisor
+           << ");\n";
+        ds << d_indent << "  __rem = __rem % (" << divisor << ");\n";
+      } else {
+        ds << d_indent << "  size_t __d" << d << " = __rem;\n";
+      }
+    }
+    auto MakeOff = [&](const ValueList& strides) {
+      std::string expr;
+      for (size_t d = 0; d < shape.Rank(); ++d) {
+        std::string term = "__d" + std::to_string(d);
+        if (d < strides.size() && !sbe::ceq(strides[d], sbe::nu(1)))
+          term += " * " + ValueSTR(strides[d]);
+        if (!expr.empty()) expr += " + ";
+        expr += term;
+      }
+      return expr.empty() ? std::string("0") : expr;
+    };
+    std::string src_off = MakeOff(from_strides);
+    std::string dst_off = MakeOff(dest_strides);
+    if (zero)
+      ds << d_indent << "  ((" << bt_name << "*)" << to_expr << ")[" << dst_off
+         << "] = (" << bt_name << ")0;\n";
+    else
+      ds << d_indent << "  ((" << bt_name << "*)" << to_expr << ")[" << dst_off
+         << "] = ((" << bt_name << "*)" << from_expr << ")[" << src_off
+         << "];\n";
+    ds << d_indent << "}\n";
+  };
+
+  auto EmitDenseLoop = [&](const std::string& count_expr,
+                           const std::string& value) {
+    EmitDMALoopHeader(level, count_expr);
+    ds << d_indent << "  " << value << "\n";
+    ds << d_indent << "}\n";
+  };
+
+  if (dec.is_zfill) {
+    if (dense)
+      EmitDenseLoop(to_size_expr + " / sizeof(" + bt_name + ")",
+                    std::string("((") + bt_name + "*)" + to_expr +
+                        ")[__i] = (" + bt_name + ")0;");
+    else
+      EmitStridedCopyLoop(to_shape, to_strides, true);
+    ds << d_indent << "__syncthreads();\n";
+  }
+  // A plain copy writes only the source-shaped prefix; the destination high
+  // side remains untouched.
+  if (dense)
+    EmitDenseLoop(from_size_expr + " / sizeof(" + bt_name + ")",
+                  std::string("((") + bt_name + "*)" + to_expr + ")[__i] = ((" +
+                      bt_name + "*)" + from_expr + ")[__i];");
+  else
+    EmitStridedCopyLoop(from_shape, to_strides);
 }
 
 void HIPCodeGen::EmitDMAPad(AST::DMA& n, const HIPDMALoweringDecision& dec,
@@ -1279,14 +1455,104 @@ void HIPCodeGen::EmitDMAPad(AST::DMA& n, const HIPDMALoweringDecision& dec,
   auto pad_cfg = dyn_cast<PadConfig>(n.config);
   assert(pad_cfg && "pad DMA must have PadConfig");
 
-  auto to_size_expr = UnScopedSizeExpr(*to_sty);
-
   std::string pad_val = "0";
   if (pad_cfg->GetPadValue()) pad_val = ExprSTR(pad_cfg->GetPadValue(), false);
 
+  const auto to_shape = to_sty->GetShape();
+  const auto& to_strides = to_sty->GetStrides();
+  const bool dense =
+      from_sty && from_sty->GetShape().Rank() == to_shape.Rank() &&
+      IsFlatContiguousLayout(from_sty->GetShape(), from_sty->GetStrides()) &&
+      IsFlatContiguousLayout(to_shape, to_strides);
+  auto StrideAt = [](const ValueList& strides, size_t i) -> ValueItem {
+    return i < strides.size() ? strides[i] : sbe::nu(1);
+  };
+
+  if (!dense) {
+    // Fill the padded destination through its own logical layout.
+    EmitDMALoopHeader(n.GetLevel(), ValueSTR(to_shape.ElementCountValue()));
+    ds << d_indent << "  size_t __rem = __i;\n";
+    for (size_t d = 0; d < to_shape.Rank(); ++d) {
+      if (d + 1 < to_shape.Rank()) {
+        std::string divisor = ValueSTR(to_shape.ValueAt(d + 1));
+        for (size_t k = d + 2; k < to_shape.Rank(); ++k)
+          divisor = "(" + divisor + " * " + ValueSTR(to_shape.ValueAt(k)) + ")";
+        ds << d_indent << "  size_t __d" << d << " = __rem / (" << divisor
+           << ");\n";
+        ds << d_indent << "  __rem = __rem % (" << divisor << ");\n";
+      } else {
+        ds << d_indent << "  size_t __d" << d << " = __rem;\n";
+      }
+    }
+    std::string dst_off;
+    for (size_t d = 0; d < to_shape.Rank(); ++d) {
+      if (!dst_off.empty()) dst_off += " + ";
+      std::string term = "__d" + std::to_string(d);
+      auto stride = StrideAt(to_strides, d);
+      if (!sbe::ceq(stride, sbe::nu(1))) term += " * " + ValueSTR(stride);
+      dst_off += term;
+    }
+    ds << d_indent << "  ((" << bt_name << "*)" << to_expr << ")["
+       << (dst_off.empty() ? "0" : dst_off) << "] = (" << bt_name << ")"
+       << pad_val << ";\n";
+    ds << d_indent << "}\n";
+    ds << d_indent << "__syncthreads();\n";
+    if (!from_sty) return;
+
+    const auto from_shape = from_sty->GetShape();
+    const auto& from_strides = from_sty->GetStrides();
+    const int rank = static_cast<int>(from_shape.Rank());
+    std::vector<std::string> pad_low_vals;
+    if (pad_cfg->pad_low) {
+      for (size_t i = 0; i < pad_cfg->pad_low->Count(); ++i)
+        pad_low_vals.push_back(ExprSTR(pad_cfg->pad_low->ValueAt(i), false));
+    }
+    while (static_cast<int>(pad_low_vals.size()) < rank)
+      pad_low_vals.push_back("0");
+
+    EmitDMALoopHeader(n.GetLevel(), ValueSTR(from_shape.ElementCountValue()));
+    ds << d_indent << "  size_t __rem = __i;\n";
+    for (int d = 0; d < rank; ++d) {
+      if (d + 1 < rank) {
+        std::string divisor = ValueSTR(from_shape.ValueAt(d + 1));
+        for (int k = d + 2; k < rank; ++k)
+          divisor =
+              "(" + divisor + " * " + ValueSTR(from_shape.ValueAt(k)) + ")";
+        ds << d_indent << "  size_t __d" << d << " = __rem / (" << divisor
+           << ");\n";
+        ds << d_indent << "  __rem = __rem % (" << divisor << ");\n";
+      } else {
+        ds << d_indent << "  size_t __d" << d << " = __rem;\n";
+      }
+    }
+    std::string src_off, pad_dst_off;
+    for (int d = 0; d < rank; ++d) {
+      if (!src_off.empty()) src_off += " + ";
+      std::string sterm = "__d" + std::to_string(d);
+      auto sstride = StrideAt(from_strides, d);
+      if (!sbe::ceq(sstride, sbe::nu(1))) sterm += " * " + ValueSTR(sstride);
+      src_off += sterm;
+
+      if (!pad_dst_off.empty()) pad_dst_off += " + ";
+      std::string coord =
+          "(__d" + std::to_string(d) + " + " + pad_low_vals[d] + ")";
+      auto dstride =
+          d < static_cast<int>(to_strides.size()) ? to_strides[d] : sbe::nu(1);
+      if (!sbe::ceq(dstride, sbe::nu(1))) coord += " * " + ValueSTR(dstride);
+      pad_dst_off += coord;
+    }
+    ds << d_indent << "  ((" << bt_name << "*)" << to_expr << ")["
+       << (pad_dst_off.empty() ? "0" : pad_dst_off) << "] = ((" << bt_name
+       << "*)" << from_expr << ")[" << (src_off.empty() ? "0" : src_off)
+       << "];\n";
+    ds << d_indent << "}\n";
+    return;
+  }
+
+  auto to_size_expr = UnScopedSizeExpr(*to_sty);
+
   // Step 1: fill entire destination with pad value
-  ds << d_indent << "for (size_t __i = threadIdx.x; __i < " << to_size_expr
-     << " / sizeof(" << bt_name << "); __i += blockDim.x) {\n";
+  EmitDMALoopHeader(n.GetLevel(), to_size_expr + " / sizeof(" + bt_name + ")");
   ds << d_indent << "  ((" << bt_name << "*)" << to_expr << ")[__i] = ("
      << bt_name << ")" << pad_val << ";\n";
   ds << d_indent << "}\n";
@@ -1296,7 +1562,6 @@ void HIPCodeGen::EmitDMAPad(AST::DMA& n, const HIPDMALoweringDecision& dec,
   if (!from_sty) return;
 
   auto from_shape = from_sty->GetShape();
-  auto to_shape = to_sty->GetShape();
   int rank = from_shape.Rank();
 
   std::vector<std::string> pad_low_vals;
@@ -1317,8 +1582,7 @@ void HIPCodeGen::EmitDMAPad(AST::DMA& n, const HIPDMALoweringDecision& dec,
     to_dim_strs.push_back(ValueSTR(to_vals[i]));
   }
 
-  ds << d_indent << "for (size_t __i = threadIdx.x; __i < " << from_elem_count
-     << "; __i += blockDim.x) {\n";
+  EmitDMALoopHeader(n.GetLevel(), from_elem_count);
 
   // Decompose flat index __i into multi-dim coords using from_shape
   ds << d_indent << "  size_t __rem = __i;\n";
@@ -1359,7 +1623,8 @@ void HIPCodeGen::EmitDMAPad(AST::DMA& n, const HIPDMALoweringDecision& dec,
   ds << d_indent << "}\n";
 }
 
-void HIPCodeGen::EmitDMATranspose(AST::DMA&, const HIPDMALoweringDecision& dec,
+void HIPCodeGen::EmitDMATranspose(AST::DMA& n,
+                                  const HIPDMALoweringDecision& dec,
                                   const std::string& from_expr,
                                   const std::string& to_expr,
                                   const ptr<SpannedType>& from_sty,
@@ -1367,13 +1632,59 @@ void HIPCodeGen::EmitDMATranspose(AST::DMA&, const HIPDMALoweringDecision& dec,
   auto bt_name = HIPNameBaseType(dec.elem_type);
   if (!from_sty) return;
 
-  auto from_shape = from_sty->GetShape();
-  auto to_shape = to_sty->GetShape();
+  const auto from_shape = from_sty->GetShape();
+  const auto to_shape = to_sty->GetShape();
+  const auto& from_strides = from_sty->GetStrides();
+  const auto& to_strides = to_sty->GetStrides();
   int rank = from_shape.Rank();
 
   auto perm = dec.transpose_perm;
   if (perm.empty()) {
     for (int i = rank - 1; i >= 0; --i) perm.push_back(i);
+  }
+
+  auto StrideAt = [](const ValueList& strides, size_t i) -> ValueItem {
+    return i < strides.size() ? strides[i] : sbe::nu(1);
+  };
+  const bool dense = from_shape.Rank() == to_shape.Rank() &&
+                     IsFlatContiguousLayout(from_shape, from_strides) &&
+                     IsFlatContiguousLayout(to_shape, to_strides);
+
+  if (!dense) {
+    EmitDMALoopHeader(n.GetLevel(), ValueSTR(from_shape.ElementCountValue()));
+    ds << d_indent << "  size_t __rem = __i;\n";
+    for (int d = 0; d < rank; ++d) {
+      if (d < rank - 1) {
+        std::string divisor = ValueSTR(from_shape.ValueAt(d + 1));
+        for (int k = d + 2; k < rank; ++k)
+          divisor =
+              "(" + divisor + " * " + ValueSTR(from_shape.ValueAt(k)) + ")";
+        ds << d_indent << "  size_t __d" << d << " = __rem / (" << divisor
+           << ");\n";
+        ds << d_indent << "  __rem = __rem % (" << divisor << ");\n";
+      } else {
+        ds << d_indent << "  size_t __d" << d << " = __rem;\n";
+      }
+    }
+    std::string src_off, dst_off;
+    for (int d = 0; d < rank; ++d) {
+      if (!src_off.empty()) src_off += " + ";
+      std::string sterm = "__d" + std::to_string(d);
+      auto sstride = StrideAt(from_strides, d);
+      if (!sbe::ceq(sstride, sbe::nu(1))) sterm += " * " + ValueSTR(sstride);
+      src_off += sterm;
+
+      if (!dst_off.empty()) dst_off += " + ";
+      std::string coord = "__d" + std::to_string(perm[d]);
+      auto dstride = StrideAt(to_strides, d);
+      if (!sbe::ceq(dstride, sbe::nu(1))) coord += " * " + ValueSTR(dstride);
+      dst_off += coord;
+    }
+    ds << d_indent << "  ((" << bt_name << "*)" << to_expr << ")["
+       << (dst_off.empty() ? "0" : dst_off) << "] = ((" << bt_name << "*)"
+       << from_expr << ")[" << (src_off.empty() ? "0" : src_off) << "];\n";
+    ds << d_indent << "}\n";
+    return;
   }
 
   auto from_size_expr = UnScopedSizeExpr(*from_sty);
@@ -1387,8 +1698,7 @@ void HIPCodeGen::EmitDMATranspose(AST::DMA&, const HIPDMALoweringDecision& dec,
     to_dim_strs.push_back(ValueSTR(to_vals[i]));
   }
 
-  ds << d_indent << "for (size_t __i = threadIdx.x; __i < " << from_elem_count
-     << "; __i += blockDim.x) {\n";
+  EmitDMALoopHeader(n.GetLevel(), from_elem_count);
 
   // Decompose flat index into source multi-dim coords
   ds << d_indent << "  size_t __rem = __i;\n";
@@ -2125,53 +2435,7 @@ void HIPCodeGen::EmitHipFree() {
 
 std::string HIPCodeGen::GenOffset(const AST::ptr<AST::ChunkAt>& ca) const {
   if (!ca || ca->NoOperation()) return "0";
-
-  sbe::ExprSum offset;
-  auto cur_strd = GetSpannedType(GetSymbolType(ca->RefSymbol()))->GetStrides();
-
-  for (size_t i = 0; i < ca->OpCount(); ++i) {
-    const auto& sop = ca->OpAt(i);
-    if (isa<AST::SOP::Reshape>(sop)) {
-      cur_strd = sop->GetBlockStrides();
-      continue;
-    }
-
-    if (isa<AST::SOP::Tiling>(sop) || isa<AST::SOP::TileAt>(sop) ||
-        isa<AST::SOP::SubSpan>(sop)) {
-      auto idx = sop->GetIndices()->Opts();
-      auto strd = sop->GetBlockStrides();
-      auto blk = sop->GetBlockShape();
-      assert(idx.HasVals());
-      assert(idx.GetVals().size() == strd.size());
-      assert((size_t)blk.Rank() == strd.size());
-
-      bool has_step = isa<AST::SOP::SubSpan>(sop) && sop->GetSteps();
-      for (size_t dim = 0; dim < idx.GetVals().size(); ++dim) {
-        if (has_step)
-          offset += idx.GetVals()[dim] * strd[dim];
-        else
-          offset += idx.GetVals()[dim] * strd[dim] * blk.ValueAt(dim);
-      }
-      cur_strd = strd;
-    } else if (isa<AST::SOP::View>(sop)) {
-      // View offsets are coordinates in the current view, so they must use
-      // the strides before the view, not the derived view's strides.
-      auto strd = sop->GetBlockStrides();
-      if (auto off_mv = sop->GetOffsets()) {
-        auto off = off_mv->Opts();
-        assert(off.GetVals().size() == cur_strd.size());
-        for (size_t dim = 0; dim < off.GetVals().size(); ++dim)
-          offset += off.GetVals()[dim] * cur_strd[dim];
-      }
-      // Advance even for a View without .from() so later offsets use its
-      // layout.
-      cur_strd = strd;
-    } else {
-      choreo_unreachable("unsupported spanned operation in HIP GenOffset.");
-    }
-  }
-
-  return ValueSTR(offset.Get());
+  return ValueSTR(ComputeChunkOffset(*ca));
 }
 
 // ============================================================================
@@ -2371,32 +2635,70 @@ const std::string HIPCodeGen::ExprSTR(AST::ptr<AST::Node> n,
         std::ostringstream oss;
         oss << "*((" << HIPNameBaseType(sty->ElementType()) << "*)" << base;
         auto shape = sty->GetShape();
-        size_t idx = 0;
-        for (auto item : da->GetIndices()) {
-          if (auto id_node = AST::GetIdentifier(item)) {
-            auto id_sname = InScopeNameForRef(id_node->name);
-            if (within_map.count(id_sname) &&
-                within_map.at(id_sname).size() > 1) {
-              for (auto& iv : within_map.at(id_sname)) {
-                auto offset_vi = sbe::sym(iv);
-                if (shape.Rank() > idx + 1)
-                  offset_vi =
-                      offset_vi * shape.TrimDims(idx + 1).ElementCountValue();
-                SimplifyExpression(offset_vi);
-                if (!sbe::ceq(offset_vi, sbe::nu(0)))
-                  oss << " + " << ValueSTR(offset_vi);
+        const auto& strides = sty->GetStrides();
+        if (IsFlatContiguousLayout(shape, strides)) {
+          size_t idx = 0;
+          for (auto item : da->GetIndices()) {
+            if (auto id_node = AST::GetIdentifier(item)) {
+              auto id_sname = InScopeNameForRef(id_node->name);
+              if (within_map.count(id_sname) &&
+                  within_map.at(id_sname).size() > 1) {
+                for (auto& iv : within_map.at(id_sname)) {
+                  auto offset_vi = sbe::sym(iv);
+                  if (shape.Rank() > idx + 1)
+                    offset_vi =
+                        offset_vi * shape.TrimDims(idx + 1).ElementCountValue();
+                  SimplifyExpression(offset_vi);
+                  if (!sbe::ceq(offset_vi, sbe::nu(0)))
+                    oss << " + " << ValueSTR(offset_vi);
+                  ++idx;
+                }
+                continue;
+              }
+            }
+            oss << " + ";
+            if (shape.Rank() > idx + 1)
+              oss << ExprSTR(item, is_host) << " * "
+                  << ValueSTR(shape.TrimDims(idx + 1).ElementCountValue());
+            else
+              oss << ExprSTR(item, is_host);
+            ++idx;
+          }
+        } else {
+          auto stride_at = [&](size_t i) -> ValueItem {
+            return i < strides.size() ? strides[i] : sbe::nu(1);
+          };
+          auto append_offset = [&](ValueItem offset_vi) {
+            offset_vi = SimplifyExpression(offset_vi);
+            if (!sbe::ceq(offset_vi, sbe::nu(0)))
+              oss << " + " << ValueSTR(offset_vi);
+          };
+          size_t idx = 0;
+          for (auto item : da->GetIndices()) {
+            if (auto id_node = AST::GetIdentifier(item)) {
+              auto id_sname = InScopeNameForRef(id_node->name);
+              if (within_map.count(id_sname) &&
+                  within_map.at(id_sname).size() > 1) {
+                for (auto& iv : within_map.at(id_sname)) {
+                  append_offset(sbe::sym(iv) * stride_at(idx));
+                  ++idx;
+                }
+              } else {
+                append_offset(sbe::sym(id_sname) * stride_at(idx));
                 ++idx;
               }
-              continue;
+            } else if (auto int_lit = AST::GetIntLiteral(*item)) {
+              append_offset(sbe::nu(int_lit->Val()) * stride_at(idx));
+              ++idx;
+            } else {
+              if (!sbe::ceq(stride_at(idx), sbe::nu(1)))
+                oss << " + (" << ExprSTR(item, is_host) << ") * "
+                    << ValueSTR(stride_at(idx));
+              else
+                oss << " + (" << ExprSTR(item, is_host) << ")";
+              ++idx;
             }
           }
-          oss << " + ";
-          if (shape.Rank() > idx + 1)
-            oss << ExprSTR(item, is_host) << " * "
-                << ValueSTR(shape.TrimDims(idx + 1).ElementCountValue());
-          else
-            oss << ExprSTR(item, is_host);
-          ++idx;
         }
         oss << ")";
         return oss.str();
@@ -2657,8 +2959,8 @@ void HIPCodeGen::EmitFixedHostHead() {
 #define __CHOREO_TARGET_AMDGPU__ 1
 #include "choreo.h"
 
-#include <hip/hip_runtime.h>
 #include <hip/hip_cooperative_groups.h>
+#include <hip/hip_runtime.h>
 
 )";
   code_segments.push_back(oss.str());

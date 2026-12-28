@@ -72,6 +72,13 @@
 | Initialize | `shared s32 [8] b {0}` |
 | From shape | `f32 [input.span] out` |
 | Parameter | `__co__ void f(f32 [M,K] x)` |
+| Strided global parameter | `__co__ void f(global f32 [M, K : ROW, 1] x)` |
+
+A strided global parameter declares an extent and an element stride for every
+axis with `shape : strides`; the two lists must have the same rank. The address
+of logical element `(m, k)` is `base + m * ROW + k * 1`. Strides must be
+positive and may be constants or symbolic names visible in the kernel body.
+Omitting `: strides` keeps the dense row-major layout.
 
 ## Parallel-By
 
@@ -115,12 +122,24 @@
 See [Explicit Vectors](vector-dsl.md) for address, mask, mutability, and
 compatibility details.
 
+## Fill
+
+| Syntax | Description |
+|--------|-------------|
+| `fill(view, value)` | Fill a traversed view/buffer synchronously; elements outside the view stay untouched |
+
+`fill` accepts declared buffers, windows, tiled/subspan views, squeezed views,
+and aliases. The scalar value is converted to the destination element type.
+The compiler picks a memset, vector stores, or a safe scalar/strided fallback
+based on the view layout and target constraints.
+
 ## DMA Operations
 
 | Syntax | Description |
 |--------|-------------|
 | `dma.copy src => dst` | Sync copy |
 | `dma.copy.async src => shared` | Async copy to storage |
+| `dma.copy.zfill src => dst` | Prefix copy with explicit zero-fill of the high side |
 | `dma.pad<low, high, mid, val> src => dst` | Pad during transfer; `mid` adds elements between adjacent source elements |
 | `dma.transp<perm> src => dst` | Transpose during transfer |
 | `dma.any` | Placeholder future |
@@ -227,3 +246,4 @@ compatibility details.
 | `--device-namespace=NS` | Wrap generated device kernels in `namespace NS` (empty = global) |
 | `--runtime-check=LEVEL` | Set assertion level (none/entry/low/medium/high/all) |
 | `--disable-runtime-check` | Disable all runtime assertions |
+| `--require-runtime-checks` | Reject builds where a required check is not enabled by the current RTC level |

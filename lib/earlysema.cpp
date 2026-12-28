@@ -2083,6 +2083,32 @@ bool EarlySemantics::Visit(AST::Parameter& n) {
 
   auto nty = n.type->GetType()->Clone();
 
+  if (auto mds = dyn_cast<AST::MultiDimSpans>(n.type->mdspan_type)) {
+    if (mds->strides) {
+      if (n.GetAttr() != ParamAttr::GLOBAL_INPUT)
+        Error1(n.LOC(), "explicit span strides are only supported for global "
+                        "parameters.");
+      auto stride_mv = dyn_cast<AST::MultiValues>(mds->strides);
+      if (!stride_mv) {
+        Error1(mds->strides->LOC(), "explicit span strides must be a list of "
+                                    "integer expressions.");
+      } else if (mds->Rank() != stride_mv->Count()) {
+        Error1(mds->strides->LOC(), "explicit span stride count (" +
+                                        std::to_string(stride_mv->Count()) +
+                                        ") must match the span rank (" +
+                                        std::to_string(mds->Rank()) + ").");
+      } else {
+        for (auto& v : stride_mv->AllValues()) {
+          auto ty = NodeType(*v);
+          if (!isa<ScalarIntegerType>(ty) && !isa<NoValueType>(ty))
+            Error1(v->LOC(), "explicit span stride must be an integer "
+                             "expression, but got '" +
+                                 PSTR(ty) + "'.");
+        }
+      }
+    }
+  }
+
   if (n.GetAttr() == ParamAttr::GLOBAL_INPUT) {
     if (auto sty = dyn_cast<SpannedType>(nty))
       sty->SetStorage(Storage::GLOBAL);
@@ -3054,6 +3080,15 @@ bool EarlySemantics::Visit(AST::ChunkAt& n) {
                              PSTR(ty) + ").");
       SetNodeType(*v, ty);
     }
+    if (auto vw = dyn_cast<AST::SOP::View>(op)) {
+      size_t v_count = 0;
+      for (auto v : vw->GetSubSpan()->AllValues()) {
+        auto ty = NodeType(*v);
+        if (IsValidRank(ty->Dims()) && IsValidRank(v_count))
+          v_count += ty->Dims();
+      }
+      if (IsValidRank(v_count)) rank = v_count;
+    }
   }
 
   SetNodeType(
@@ -3178,6 +3213,28 @@ bool EarlySemantics::Visit(AST::Call& n) {
   TraceEachVisit(n);
 
   size_t ec = error_count;
+
+  if (n.IsFill()) {
+    if (n.arguments->Count() != 2) {
+      Error1(n.LOC(),
+             "'fill' expects exactly 2 arguments (view, value), but got " +
+                 std::to_string(n.arguments->Count()) + ".");
+    } else {
+      auto dest = n.arguments->ValueAt(0);
+      if (!GetSpannedType(NodeType(*dest)))
+        Error1(dest->LOC(),
+               "fill expects a spanned view/buffer as its first argument, "
+               "but got '" +
+                   PSTR(NodeType(*dest)) + "'.");
+    }
+    if (!CCtx().GetTarget().SupportsFill())
+      Error1(n.LOC(), "'fill' is not supported by the current target '" +
+                          CCtx().TargetName() + "'.");
+    if (pl_depth == 0)
+      Error1(n.LOC(), "'fill' must be used inside a parallel-by block.");
+    SetNodeType(n, MakeVoidType());
+    return ec == error_count;
+  }
 
   // Promote croq:: namespaced calls to BIF status
   if (!n.IsBIF() && n.function->name.rfind("croq::", 0) == 0) { n.SetBIF(); }
@@ -4062,6 +4119,12 @@ bool EarlySemantics::Visit(AST::IfElseBlock& n) {
 
 bool EarlySemantics::Visit(AST::FunctionDecl& n) {
   TraceEachVisit(n);
+
+  if (n.ret_type)
+    if (auto mds = dyn_cast<AST::MultiDimSpans>(n.ret_type->mdspan_type);
+        mds && mds->strides)
+      Error1(mds->strides->LOC(), "explicit span strides are only supported "
+                                  "for global parameters.");
 
   if (n.ret_type->IsVoid())
     requires_return = false;

@@ -1124,6 +1124,21 @@ bool SemaChecker::VisitNode(AST::Parameter& n) {
 
   if (n.sym) input_deps.Add(InScopeName(n.sym->name));
 
+  if (auto mds = dyn_cast<AST::MultiDimSpans>(n.type->mdspan_type))
+    if (mds->strides)
+      if (auto sty = GetSpannedType(n.GetType())) {
+        const auto& strides = sty->GetStrides();
+        for (size_t i = 0; i < strides.size(); ++i) {
+          auto pred = sbe::oc_gt(strides[i], sbe::nu(0))->Normalize();
+          if (!IsValidValueItem(pred)) continue;
+          FCtx(fname).GetAssessor(*this).Assess(
+              AssessPolicy::Error, pred,
+              "global span stride for dimension " + std::to_string(i) +
+                  " must be positive (" + STR(strides[i]) + " <= 0).",
+              UsageType::ElementAccess, AssessType::ENTRY, n.LOC(), &n);
+        }
+      }
+
   return true;
 }
 
@@ -1493,6 +1508,11 @@ bool SemaChecker::VisitNode(AST::DMA& n) {
     return false;
   }
 
+  if (n.IsOOBZeroFill() && n.operation != ".copy") {
+    Error1(n.LOC(), "dma.zfill is only supported on dma.copy.");
+    return false;
+  }
+
   if (n.IsSparse()) {
     extern Option<bool> sim_sparse;
     if (!sim_sparse) {
@@ -1592,37 +1612,93 @@ bool SemaChecker::VisitNode(AST::DMA& n) {
                           ") with " + PSTR(pc) + " and 'to'(" + PSTR(tty) +
                           ").");
     } else {
+      // Pad extents may be compile-time constants or runtime parameters.
+      // Normalization wraps non-u32 extents in an EXPLICIT_CAST; the cast
+      // node itself carries no value item, so resolve its operand instead of
+      // dropping all pad checks for dynamic extents.
+      auto GetPadValue = [&](auto&& self,
+                             const ptr<AST::Node>& node) -> ValueItem {
+        if (!node) return GetInvalidValueItem();
+        if (auto lit = dyn_cast<AST::IntLiteral>(node))
+          return sbe::nu(lit->Val());
+        if (auto id = dyn_cast<AST::Identifier>(node))
+          return sbe::sym(InScopeName(id->name));
+        if (auto e = dyn_cast<AST::Expr>(node)) {
+          if (e->Opts().HasVal()) return e->Opts().GetVal();
+          if (e->Opts().HasVals() && e->Opts().GetVals().size() == 1)
+            return e->Opts().GetVals().front();
+          if (auto cast = dyn_cast<AST::CastExpr>(e))
+            return self(self, cast->GetR());
+          if (auto ref = e->GetReference()) return self(self, ref);
+          if (e->GetForm() == AST::Expr::Unary) {
+            auto rhs = self(self, e->GetR());
+            if (!IsValidValueItem(rhs)) return GetInvalidValueItem();
+            if (e->op == Op::LogicNot || e->op == Op::BitNot)
+              return sbe::uop(ToOpCode(e->op), rhs)->Normalize();
+            return GetInvalidValueItem();
+          }
+          if (e->GetForm() == AST::Expr::Binary) {
+            auto lhs = self(self, e->GetL());
+            auto rhs = self(self, e->GetR());
+            if (!IsValidValueItem(lhs) || !IsValidValueItem(rhs))
+              return GetInvalidValueItem();
+            if (e->op == Op::Add || e->op == Op::Sub || e->op == Op::Mul ||
+                e->op == Op::Div || e->op == Op::Mod || e->op == Op::Eq ||
+                e->op == Op::Ne || e->op == Op::Lt || e->op == Op::Gt ||
+                e->op == Op::Le || e->op == Op::Ge || e->op == Op::LogicAnd ||
+                e->op == Op::LogicOr || e->op == Op::BitAnd ||
+                e->op == Op::BitOr || e->op == Op::BitXor || e->op == Op::Shl ||
+                e->op == Op::Shr)
+              return sbe::bop(ToOpCode(e->op), lhs, rhs)->Normalize();
+            return GetInvalidValueItem();
+          }
+          if (e->GetForm() == AST::Expr::Ternary) {
+            auto pred = self(self, e->GetC());
+            auto lhs = self(self, e->GetL());
+            auto rhs = self(self, e->GetR());
+            if (!IsValidValueItem(pred) || !IsValidValueItem(lhs) ||
+                !IsValidValueItem(rhs))
+              return GetInvalidValueItem();
+            return sbe::sel(pred, lhs, rhs)->Normalize();
+          }
+        }
+        return GetInvalidValueItem();
+      };
+
       size_t dim_count = f_shape.DimCount();
       for (size_t i = 0; i < dim_count; ++i) {
-        auto h_i = cast<AST::Expr>(pc->pad_high->ValueAt(i));
-        auto l_i = cast<AST::Expr>(pc->pad_low->ValueAt(i));
-        auto m_i = cast<AST::Expr>(pc->pad_mid->ValueAt(i));
-        if (!h_i->Opts().HasVal()) {
-          VST_DEBUG(dbgs() << "Expression: " << PSTR(pc->pad_high->ValueAt(i))
-                           << " does not have a value!\n");
-          return false;
+        auto h_val = GetPadValue(GetPadValue, pc->pad_high->ValueAt(i));
+        auto l_val = GetPadValue(GetPadValue, pc->pad_low->ValueAt(i));
+        auto m_val = GetPadValue(GetPadValue, pc->pad_mid->ValueAt(i));
+        if (!IsValidValueItem(h_val) || !IsValidValueItem(l_val) ||
+            !IsValidValueItem(m_val)) {
+          VST_DEBUG(dbgs() << "dma.pad extent for dimension " << i
+                           << " does not have a computable value; skipping "
+                              "shape assessment.\n");
+          continue;
         }
-        if (!l_i->Opts().HasVal()) {
-          VST_DEBUG(dbgs() << "Expression: " << PSTR(pc->pad_low->ValueAt(i))
-                           << " does not have a value!\n");
-          return false;
-        }
-        if (!m_i->Opts().HasVal()) {
-          VST_DEBUG(dbgs() << "Expression: " << PSTR(pc->pad_mid->ValueAt(i))
-                           << " does not have a value!\n");
-          return false;
-        }
-
+        CreateAssessment(sbe::bop(OpCode::GE, l_val, sbe::nu(0)),
+                         "dma.pad low padding for dimension " +
+                             std::to_string(i) + " must be nonnegative.",
+                         n.LOC(), n.from, UsageType::ShapeCompatibility, &n);
+        CreateAssessment(sbe::bop(OpCode::GE, h_val, sbe::nu(0)),
+                         "dma.pad high padding for dimension " +
+                             std::to_string(i) + " must be nonnegative.",
+                         n.LOC(), n.from, UsageType::ShapeCompatibility, &n);
+        CreateAssessment(sbe::bop(OpCode::GE, m_val, sbe::nu(0)),
+                         "dma.pad mid padding for dimension " +
+                             std::to_string(i) + " must be nonnegative.",
+                         n.LOC(), n.from, UsageType::ShapeCompatibility, &n);
         auto pad_length =
-            h_i->Opts().GetVal() + l_i->Opts().GetVal() +
-            (f_shape.ValueAt(i) - sbe::nu(1)) * m_i->Opts().GetVal();
-        if (!IsValueItemEqual(f_shape.ValueAt(i) + pad_length,
-                              t_shape.ValueAt(i))) {
-          Error1(n.LOC(), "Type inconsistent between DMA 'from'(" + PSTR(fty) +
-                              ") with " + PSTR(pc) + " and 'to'(" + PSTR(tty) +
-                              ").");
-          break;
-        }
+            h_val + l_val + (f_shape.ValueAt(i) - sbe::nu(1)) * m_val;
+        auto eq = sbe::oc_eq((f_shape.ValueAt(i) + pad_length)->Normalize(),
+                             t_shape.ValueAt(i))
+                      ->Normalize();
+        CreateAssessment(eq,
+                         "Type inconsistent between DMA 'from'(" + PSTR(fty) +
+                             ") with " + PSTR(pc) + " and 'to'(" + PSTR(tty) +
+                             ") at the " + Ordinal(i + 1) + " dim.",
+                         n.LOC(), n.from, UsageType::ShapeCompatibility, &n);
       }
     }
   } else if (!(cast<SpannedType>(fty)->LogicalEqual(*tty))) {
@@ -2092,6 +2168,203 @@ bool SemaChecker::VisitNode(AST::ChunkAt& n) {
     }
   }
 
+  // Resolve and validate explicit span windows. The compiler executes the
+  // window the user declares: a view/subspan window must fit its immediate
+  // source view instead of being silently clipped or padded. Static
+  // violations are compile errors; dynamic bounds become assessments so the
+  // RTC level only controls whether the check is emitted.
+  if (n.HasOperation()) {
+    auto base_sty = GetSpannedType(GetSymbolType(n.RefSymbol()));
+    if (base_sty) {
+      Shape cur_shape = base_sty->GetShape();
+      ValueList cur_strides = base_sty->GetStrides();
+      ptr<AST::Node> ca_node(&n, [](AST::Node*) {});
+      auto ExtractValues = [](const ptr<AST::MultiValues>& mv,
+                              ValueList& vals) -> bool {
+        if (!mv) return false;
+        if (mv->Opts().HasVals()) {
+          vals = mv->Opts().GetVals();
+          return !vals.empty();
+        }
+        vals.clear();
+        for (const auto& v : mv->AllValues()) {
+          if (auto e = dyn_cast<AST::Expr>(v)) {
+            if (e->Opts().HasVals())
+              for (const auto& vi : e->Opts().GetVals()) vals.push_back(vi);
+            else if (e->Opts().HasVal())
+              vals.push_back(e->Opts().GetVal());
+            else
+              return false;
+          } else if (auto lit = dyn_cast<AST::IntLiteral>(v)) {
+            vals.push_back(sbe::nu(lit->Val()));
+          } else {
+            return false;
+          }
+        }
+        return !vals.empty();
+      };
+      auto Report = [&](ValueItem pred, const std::string& msg,
+                        const location& loc) {
+        if (!IsValidValueItem(pred)) return;
+        pred = pred->Normalize();
+        if (!IsComputable(pred)) return;
+        CreateAssessment(pred, msg, loc, ca_node, UsageType::ElementAccess, &n);
+      };
+
+      for (const auto& op : n.AllOperations()) {
+        if (auto view = dyn_cast<AST::SOP::View>(op)) {
+          const auto& view_shape = view->GetBlockShape();
+          const auto& view_strides = view->GetBlockStrides();
+          if (cur_shape.IsValid() && view_shape.IsValid() &&
+              cur_strides.size() == cur_shape.Rank() &&
+              view_strides.size() == view_shape.Rank()) {
+            ValueList offsets;
+            bool offsets_ok = true;
+            if (view->GetOffsets()) {
+              offsets_ok = ExtractValues(view->GetOffsets(), offsets) &&
+                           offsets.size() == cur_shape.Rank();
+            } else {
+              offsets.assign(cur_shape.Rank(), sbe::nu(0));
+            }
+            if (!offsets_ok) offsets.assign(cur_shape.Rank(), sbe::nu(0));
+
+            ValueItem origin = sbe::nu(0);
+            for (size_t i = 0; i < offsets.size(); ++i) {
+              Report(sbe::bop(OpCode::GE, offsets[i], sbe::nu(0)),
+                     "view.from offset for dimension " + std::to_string(i) +
+                         " must be nonnegative (" + STR(offsets[i]) + " < 0).",
+                     view->LOC());
+              auto term = sbe::bop(OpCode::MULTIPLY, offsets[i], cur_strides[i])
+                              ->Normalize();
+              origin = sbe::bop(OpCode::ADD, origin, term)->Normalize();
+            }
+
+            for (size_t i = 0; i < view_shape.Rank(); ++i)
+              Report(sbe::bop(OpCode::GE, view_shape.ValueAt(i), sbe::nu(0)),
+                     "view extent for dimension " + std::to_string(i) +
+                         " must be nonnegative (" + STR(view_shape.ValueAt(i)) +
+                         " < 0).",
+                     view->LOC());
+            if (view->GetStrides()) {
+              for (size_t i = 0;
+                   i < view_strides.size() && i < view_shape.Rank(); ++i)
+                Report(sbe::bop(OpCode::GT, view_strides[i], sbe::nu(0)),
+                       "view stride for dimension " + std::to_string(i) +
+                           " must be positive (" + STR(view_strides[i]) +
+                           " <= 0).",
+                       view->LOC());
+            }
+            bool same_axis_mapping = view_shape.Rank() == cur_shape.Rank() &&
+                                     view_strides.size() == cur_strides.size();
+            for (size_t i = 0; same_axis_mapping && i < cur_shape.Rank(); ++i)
+              if (!sbe::ceq(view_strides[i], cur_strides[i]))
+                same_axis_mapping = false;
+            if (!same_axis_mapping) {
+              for (size_t i = 0; i < offsets.size() && i < cur_shape.Rank();
+                   ++i)
+                Report(sbe::bop(OpCode::LE, offsets[i], cur_shape.ValueAt(i)),
+                       "view.from offset for dimension " + std::to_string(i) +
+                           " (" + STR(offsets[i]) + " > " +
+                           STR(cur_shape.ValueAt(i)) +
+                           ") exceeds the source view extent.",
+                       view->LOC());
+            }
+            if (same_axis_mapping) {
+              for (size_t i = 0; i < cur_shape.Rank(); ++i) {
+                auto off_plus_ext =
+                    sbe::bop(OpCode::ADD, offsets[i], view_shape.ValueAt(i))
+                        ->Normalize();
+                auto fits =
+                    sbe::bop(OpCode::LE, off_plus_ext, cur_shape.ValueAt(i))
+                        ->Normalize();
+                Report(fits,
+                       "view window dimension " + std::to_string(i) +
+                           " (offset " + STR(offsets[i]) + " + extent " +
+                           STR(view_shape.ValueAt(i)) + " > " +
+                           STR(cur_shape.ValueAt(i)) +
+                           ") exceeds the source view extent.",
+                       view->LOC());
+              }
+            }
+
+            const bool need_span_check = view->GetStrides() != nullptr ||
+                                         view_shape.Rank() != cur_shape.Rank();
+            if (need_span_check) {
+              ValueItem view_span = sbe::nu(0);
+              for (size_t i = 0; i < view_shape.Rank(); ++i) {
+                auto ext = sbe::bop(OpCode::SUBTRACT, view_shape.ValueAt(i),
+                                    sbe::nu(1))
+                               ->Normalize();
+                auto term = sbe::bop(OpCode::MULTIPLY, ext, view_strides[i])
+                                ->Normalize();
+                view_span = sbe::bop(OpCode::ADD, view_span, term)->Normalize();
+              }
+              ValueItem src_span = sbe::nu(0);
+              for (size_t i = 0; i < cur_shape.Rank(); ++i) {
+                auto ext =
+                    sbe::bop(OpCode::SUBTRACT, cur_shape.ValueAt(i), sbe::nu(1))
+                        ->Normalize();
+                auto term = sbe::bop(OpCode::MULTIPLY, ext, cur_strides[i])
+                                ->Normalize();
+                src_span = sbe::bop(OpCode::ADD, src_span, term)->Normalize();
+              }
+              auto max_addr =
+                  sbe::bop(OpCode::ADD, origin, view_span)->Normalize();
+              Report(sbe::bop(OpCode::LE, max_addr, src_span),
+                     "view access range (last element offset " + STR(max_addr) +
+                         " > " + STR(src_span) +
+                         ") exceeds the source view bounds.",
+                     view->LOC());
+            }
+          }
+        } else if (auto sub = dyn_cast<AST::SOP::SubSpan>(op)) {
+          // Keep modspan and step semantics unchanged in this phase.
+          if (!sub->IsModSpan() && !sub->GetSteps()) {
+            const auto& extent = sub->GetBlockShape();
+            if (cur_shape.IsValid() && extent.IsValid() &&
+                extent.Rank() == cur_shape.Rank()) {
+              ValueList indices;
+              bool indices_ok = true;
+              if (sub->GetIndices()) {
+                indices_ok = ExtractValues(sub->GetIndices(), indices) &&
+                             indices.size() == cur_shape.Rank();
+              } else {
+                indices.assign(cur_shape.Rank(), sbe::nu(0));
+              }
+              if (!indices_ok) indices.assign(cur_shape.Rank(), sbe::nu(0));
+              for (size_t i = 0; i < cur_shape.Rank(); ++i) {
+                auto origin =
+                    sbe::bop(OpCode::MULTIPLY, indices[i], extent.ValueAt(i))
+                        ->Normalize();
+                auto end = sbe::bop(OpCode::ADD, origin, extent.ValueAt(i))
+                               ->Normalize();
+                Report(sbe::bop(OpCode::GE, extent.ValueAt(i), sbe::nu(0)),
+                       "subspan extent for dimension " + std::to_string(i) +
+                           " must be nonnegative (" + STR(extent.ValueAt(i)) +
+                           " < 0).",
+                       sub->LOC());
+                Report(sbe::bop(OpCode::GE, indices[i], sbe::nu(0)),
+                       "subspan index for dimension " + std::to_string(i) +
+                           " must be nonnegative (" + STR(indices[i]) +
+                           " < 0).",
+                       sub->LOC());
+                Report(sbe::bop(OpCode::LE, end, cur_shape.ValueAt(i)),
+                       "subspan window dimension " + std::to_string(i) +
+                           " (origin " + STR(origin) + " + extent " +
+                           STR(extent.ValueAt(i)) + " > " +
+                           STR(cur_shape.ValueAt(i)) +
+                           ") exceeds the source view extent.",
+                       sub->LOC());
+              }
+            }
+          }
+        }
+        if (op->GetBlockShape().IsValid()) cur_shape = op->GetBlockShape();
+        if (!op->GetBlockStrides().empty()) cur_strides = op->GetBlockStrides();
+      }
+    }
+  }
+
   return true;
 }
 
@@ -2278,6 +2551,41 @@ bool SemaChecker::VisitNode(AST::Call& n) {
 
   if (n.IsBIF()) {
     const auto func_name = n.function->name;
+    if (n.IsFill()) {
+      if (n.arguments->Count() != 2) {
+        Error1(n.LOC(),
+               "'fill' expects exactly 2 arguments (view, value), but got " +
+                   std::to_string(n.arguments->Count()) + ".");
+        return true;
+      }
+      auto dest = n.arguments->ValueAt(0);
+      auto value = n.arguments->ValueAt(1);
+      auto sty = GetSpannedType(NodeType(*dest));
+      if (!sty) {
+        Error1(dest->LOC(),
+               "fill expects a spanned view/buffer as its first argument, but "
+               "got '" +
+                   PSTR(NodeType(*dest)) + "'.");
+        return true;
+      }
+      auto elem = sty->ElementType();
+      if (!IsNumericOrBooleanType(elem)) {
+        Error1(dest->LOC(), "fill destination element type '" + STR(elem) +
+                                "' is not a scalar numeric or bool type.");
+      }
+      auto vty = NodeType(*value);
+      if (isa<VectorType>(vty)) {
+        Error1(value->LOC(),
+               "fill value must be a scalar expression; vector values are not "
+               "supported.");
+      } else if (!IsNumericOrBooleanType(ScalarOrVectorElementType(vty))) {
+        Error1(value->LOC(),
+               "fill value must be a scalar numeric or bool expression, but "
+               "got '" +
+                   PSTR(vty) + "'.");
+      }
+      return true;
+    }
     if (func_name == "assert") {
       auto cmp = n.arguments->ValueAt(0);
       if (auto cexpr = dyn_cast<AST::Expr>(cmp);
