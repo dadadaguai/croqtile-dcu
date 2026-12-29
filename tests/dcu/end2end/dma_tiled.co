@@ -7,8 +7,8 @@ __co__ auto tiled_copy_chunkat(s32 [128, 64] input) {
   parallel p by 4 : block
     parallel q by 64 : thread {
       shared s32 [32, 64] tile;
-      dma.copy input.chunkat(p, _) => tile;
-      dma.copy tile => output.chunkat(p, _);
+      dma.copy input.chunkat(p, _) => tile : block;
+      dma.copy tile => output.chunkat(p, _) : block;
     }
 
   return output;
@@ -20,8 +20,8 @@ __co__ auto tiled_copy_view_from(s32 [64, 32] input) {
   parallel p by 4 : block
     parallel q by 32 : thread {
       shared s32 [16, 32] tile;
-      dma.copy input.view(16, 32).from(p * 16, 0) => tile;
-      dma.copy tile => output.view(16, 32).from(p * 16, 0);
+      dma.copy input.view(16, 32).from(p * 16, 0) => tile : block;
+      dma.copy tile => output.view(16, 32).from(p * 16, 0) : block;
     }
 
   return output;
@@ -32,7 +32,7 @@ __co__ auto tiled_transp(s32 [16, 16] input) {
 
   parallel p by 1 : block
     parallel q by 32 : thread {
-      dma.transp<1, 0> input => output;
+      dma.transp<1, 0> input => output : block;
     }
 
   return output;

@@ -4,8 +4,8 @@ __co__ auto dma_copy_basic(s32 [32, 32] input) {
   s32[input.span] output;
 
   parallel by 1, by 1 {
-    f = dma.copy input => shared;
-    dma.copy f.data => output;
+    f = dma.copy input => shared : block;
+    dma.copy f.data => output : block;
   }
 
   return output;
