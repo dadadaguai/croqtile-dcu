@@ -500,6 +500,7 @@ public:
 
   bool Visit(AST::NamedVariableDecl& n) override {
     auto name = n.name_str;
+    if (isa<VectorCursorType>(GetSymbolType(name))) return true;
     bool ref = n.HasNote("ref");
     cgi.AddSymbolDetail(fname, {InScopeName(name), GetSymbolType(name), ref});
     if (isa<AST::Select>(n.init_expr)) select_syms.insert(InScopeName(name));
@@ -551,7 +552,8 @@ public:
     for (auto param : n.values) {
       cgi.AddSymbolDetail(fname,
                           {InScopeName(param->sym->name), param->GetType(),
-                           param->pass_by_ref, index++, param->GetAttr()});
+                           param->pass_by_ref, index++, param->GetAttr(), "",
+                           false, param->IsOptional()});
     }
     return true;
   }

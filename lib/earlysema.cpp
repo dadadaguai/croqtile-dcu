@@ -100,9 +100,41 @@ static void VectorizeLastCoordinate(const AST::ptr<AST::DataAccess>& access,
   access->indices->SetValueAt(last, indexed);
 }
 
+ptr<AST::Identifier>
+EarlySemantics::GetOptionalPresenceId(const ptr<AST::Expr>& pred,
+                                      bool& negated) const {
+  negated = false;
+  if (!pred) return nullptr;
+  ptr<AST::Node> node = pred;
+  while (node) {
+    auto expr = dyn_cast<AST::Expr>(node);
+    if (!expr) break;
+    if (auto ref = expr->GetReference()) {
+      node = ref;
+      continue;
+    }
+    if (expr->IsUnary() && expr->GetOp() == Op::LogicNot) {
+      negated = !negated;
+      node = expr->GetR();
+      continue;
+    }
+    break;
+  }
+  return dyn_cast<AST::Identifier>(node);
+}
+
+bool EarlySemantics::IsOptionalGuarded(const std::string& name) const {
+  for (auto it = optional_guard_frames.rbegin();
+       it != optional_guard_frames.rend(); ++it)
+    if (it->active_guard.count(name)) return true;
+  return false;
+}
+
 bool EarlySemantics::BeforeVisitImpl(AST::Node& n) {
   if (auto vm = dyn_cast<AST::VectorMemory>(&n))
     vector_memory_addresses.insert(vm->Address().get());
+  else if (auto vc = dyn_cast<AST::VectorCursor>(&n))
+    vector_memory_addresses.insert(vc->Address().get());
   if (isa<AST::Program>(&n)) {
     type_equals.Reset();
   } else if (isa<AST::ChoreoFunction>(&n)) {
@@ -119,6 +151,9 @@ bool EarlySemantics::BeforeVisitImpl(AST::Node& n) {
     integer_constants.clear();
     mma_fragment_symbols.clear();
     vector_memory_addresses.clear();
+    optional_global_params.clear();
+    optional_guard_frames.clear();
+    in_optional_presence_pred = 0;
   } else if (auto pb = dyn_cast<AST::ParallelBy>(&n)) {
     if (pl_depth == 0) pb->SetOuter(true);
     pl_depth++;
@@ -209,8 +244,32 @@ bool EarlySemantics::BeforeVisitImpl(AST::Node& n) {
                  "' in the " + (fr->dim == 0 ? "column" : "row") +
                  " direction (dim=" + std::to_string(fr->dim) + ").");
     }
+  } else if (auto ie = dyn_cast<AST::IfElseBlock>(&n)) {
+    OptionalGuardFrame frame;
+    bool negated = false;
+    auto id = GetOptionalPresenceId(ie->pred, negated);
+    if (id && optional_global_params.count(id->name)) {
+      frame.presence_test = true;
+      if (negated)
+        frame.else_guard.insert(id->name);
+      else
+        frame.then_guard.insert(id->name);
+      frame.active_guard = frame.then_guard;
+      ++in_optional_presence_pred;
+      ie->pred->AddNote("optional_presence", id->name);
+      id->AddNote("optional_presence", id->name);
+    }
+    optional_guard_frames.push_back(std::move(frame));
   }
 
+  return true;
+}
+
+bool EarlySemantics::InMidVisitImpl(AST::Node& n) {
+  if (isa<AST::IfElseBlock>(&n) && !optional_guard_frames.empty()) {
+    auto& frame = optional_guard_frames.back();
+    if (frame.presence_test) frame.active_guard = frame.else_guard;
+  }
   return true;
 }
 
@@ -252,6 +311,13 @@ bool EarlySemantics::AfterVisitImpl(AST::Node& n) {
     assign_id = "";
   } else if (isa<AST::ForeachBlock>(&n) || isa<AST::WhileBlock>(&n)) {
     inside_loop = false;
+  } else if (isa<AST::IfElseBlock>(&n)) {
+    assert(!optional_guard_frames.empty());
+    optional_guard_frames.pop_back();
+  } else if (isa<AST::ChoreoFunction>(&n)) {
+    optional_global_params.clear();
+    optional_guard_frames.clear();
+    in_optional_presence_pred = 0;
   }
 
   return true;
@@ -336,6 +402,11 @@ bool EarlySemantics::Visit(AST::Expr& n) {
 
   if (in_template_param) {
     SetNodeType(n, MakeIntegerType());
+    return true;
+  }
+
+  if (n.HasNote("optional_presence")) {
+    SetNodeType(n, MakeBooleanType());
     return true;
   }
 
@@ -1339,6 +1410,19 @@ bool EarlySemantics::Visit(AST::NamedVariableDecl& n) {
     if (!CheckInitializerType(ety, n.name_str, n.init_expr->LOC()))
       return false;
 
+    if (isa<VectorCursorType>(ety)) {
+      if (!isa<AST::VectorCursor>(AST::Ref(n.init_expr))) {
+        Error1(n.LOC(), "vector cursor values cannot be copied; initialize a "
+                        "cursor directly from 'vec.leaptr(...)'.");
+        return false;
+      }
+      if (n.GetMemory()) {
+        Error1(n.LOC(), "vector cursor declarations cannot have a storage "
+                        "qualifier.");
+        return false;
+      }
+    }
+
     // since the type annotation exists, it requires to check its consistance
     // with the initializer
     if (isa<MDSpanType>(ety)) {
@@ -1852,6 +1936,196 @@ bool EarlySemantics::Visit(AST::VectorMemory& n) {
   return error_count_before == error_count;
 }
 
+bool EarlySemantics::Visit(AST::VectorCursor& n) {
+  TraceEachVisit(n);
+  size_t error_count_before = error_count;
+  if (!CCtx().TargetSupportsExplicitVectorCursor())
+    Error1(n.LOC(), "explicit vector cursors are not supported by target '" +
+                        CCtx().GetTarget().Name() + "' (arch: " +
+                        CCtx().GetArch() + "); requires TAR/leaptr support.");
+  if (pl_depth == 0)
+    Error1(n.LOC(),
+           "explicit vector operations must be inside a parallel-by scope.");
+
+  size_t lane_count = 0;
+  size_t vector_coordinate_count = 0;
+  size_t vector_coordinate_index = 0;
+  size_t coordinate_index = 0;
+  bool unit_stride_coordinate = false;
+  for (auto& index : n.Address()->GetIndices()) {
+    if (auto vty = dyn_cast<VectorType>(NodeType(*index))) {
+      if (lane_count && lane_count != vty->ElemCount())
+        Error1(index->LOC(), "vector address coordinates have mismatched lane "
+                             "counts (" +
+                                 std::to_string(lane_count) + " vs. " +
+                                 std::to_string(vty->ElemCount()) + ").");
+      lane_count = vty->ElemCount();
+      ++vector_coordinate_count;
+      vector_coordinate_index = coordinate_index;
+      unit_stride_coordinate = vector_units.Contains(index);
+      SetVectorIndexRole(*index, unit_stride_coordinate
+                                     ? VectorIndexRole::Logical
+                                     : VectorIndexRole::AddressOffset);
+    }
+    ++coordinate_index;
+  }
+
+  const auto set_error_type = [&] {
+    SetNodeType(n,
+                MakeVectorCursorType(BaseType::S32, lane_count ? lane_count : 1,
+                                     Storage::NONE, n.Address()->GetDataName(),
+                                     n.StrideCount()));
+  };
+  if (vector_coordinate_count != 1) {
+    Error1(n.Address()->LOC(), "explicit vector cursor length requires "
+                               "scalar address coordinates.");
+    set_error_type();
+    return false;
+  }
+
+  bool contiguous = vector_coordinate_count == 1 && unit_stride_coordinate &&
+                    vector_coordinate_index + 1 == coordinate_index;
+  n.SetAccessKind(contiguous ? VectorAddressKind::Contiguous
+                             : VectorAddressKind::Indirect);
+  if (!contiguous) {
+    Error1(n.Address()->LOC(),
+           "explicit vector cursor requires a contiguous trailing vector "
+           "coordinate with unit lane stride.");
+  }
+
+  auto address_ty = NodeType(*n.Address());
+  auto address_scalar = dyn_cast<ScalarType>(address_ty);
+  if (!address_scalar) {
+    Error1(n.Address()->LOC(), "vector cursor address must name a scalar "
+                               "element but got " +
+                                   PSTR(address_ty) + ".");
+    set_error_type();
+    return false;
+  }
+
+  auto check_stride = [&](const ptr<AST::Expr>& stride) {
+    if (!stride) return;
+    auto stride_ty = NodeType(*stride);
+    auto stride_elem =
+        stride_ty ? ScalarOrVectorElementType(stride_ty) : BaseType::UNKNOWN;
+    if (!stride_ty || isa<VectorType>(stride_ty) ||
+        !IsIntegerType(stride_elem)) {
+      Error1(stride->LOC(),
+             "vec.leaptr stride must be a scalar integer element count.");
+    }
+  };
+  check_stride(n.Stride());
+  for (const auto& stride : n.ExtraStrides()) check_stride(stride);
+
+  n.SetLaneCount(lane_count);
+  n.SetVectorCoordinateIndex(vector_coordinate_index);
+  SetNodeType(n, MakeVectorCursorType(
+                     address_scalar->GetBaseType(), lane_count ? lane_count : 1,
+                     address_scalar->GetStorage(), n.Address()->GetDataName(),
+                     n.StrideCount()));
+  return error_count_before == error_count;
+}
+
+bool EarlySemantics::Visit(AST::VectorCursorMemory& n) {
+  TraceEachVisit(n);
+  size_t error_count_before = error_count;
+  if (!CCtx().TargetSupportsExplicitVectorCursor())
+    Error1(n.LOC(), "explicit vector cursors are not supported by target '" +
+                        CCtx().GetTarget().Name() + "' (arch: " +
+                        CCtx().GetArch() + "); requires TAR/leaptr support.");
+  if (pl_depth == 0)
+    Error1(n.LOC(),
+           "explicit vector operations must be inside a parallel-by scope.");
+
+  const auto set_error_type = [&] {
+    SetNodeType(n, n.IsLoad() ? ptr<Type>(MakeVectorType(BaseType::S32, 1))
+                              : ptr<Type>(MakeNoValueType()));
+  };
+  auto cursor_id = n.Cursor();
+  if (!cursor_id || !SSTab().IsDeclared(cursor_id->name)) {
+    Error1(n.LOC(), "vector cursor memory operation requires a declared "
+                    "cursor created by 'vec.leaptr'.");
+    set_error_type();
+    return false;
+  }
+  auto cursor_ty = dyn_cast<VectorCursorType>(GetSymbolType(cursor_id->name));
+  if (!cursor_ty) {
+    Error1(cursor_id->LOC(),
+           "vector cursor memory operation expects a cursor created by "
+           "'vec.leaptr', but '" +
+               cursor_id->name + "' is not a vector cursor.");
+    set_error_type();
+    return false;
+  }
+
+  const auto elem = cursor_ty->ElemType();
+  const auto lane_count = cursor_ty->LaneCount();
+  if (n.IsLoad()) {
+    SetNodeType(n, MakeVectorType(elem, lane_count));
+    return error_count_before == error_count;
+  }
+
+  auto check_value_type = [&](const ptr<Type>& ty, const location& loc) {
+    if (auto vty = dyn_cast<VectorType>(ty)) {
+      if (vty->ElemCount() != lane_count)
+        Error1(loc, "vector cursor store value has " +
+                        std::to_string(vty->ElemCount()) +
+                        " lanes but the cursor has " +
+                        std::to_string(lane_count) + ".");
+    }
+    auto actual = ScalarOrVectorElementType(ty);
+    bool compatible = actual == elem;
+    if (!compatible && (IsIntegerType(actual) || IsFloatType(actual)) &&
+        (IsIntegerType(elem) || IsFloatType(elem))) {
+      auto promoted = PromoteType(actual, elem);
+      compatible = promoted.lty == promoted.rty && promoted.lty == elem;
+    }
+    if (!compatible)
+      Error1(loc, "vector cursor store value element type '" + STR(actual) +
+                      "' is not convertible to buffer element type '" +
+                      STR(elem) + "'.");
+  };
+  check_value_type(NodeType(*n.Value()), n.Value()->LOC());
+  SetNodeType(n, MakeNoValueType());
+  return error_count_before == error_count;
+}
+
+bool EarlySemantics::Visit(AST::VectorCursorStride& n) {
+  TraceEachVisit(n);
+  size_t error_count_before = error_count;
+  if (!CCtx().TargetSupportsExplicitVectorCursor())
+    Error1(n.LOC(), "explicit vector cursors are not supported by target '" +
+                        CCtx().GetTarget().Name() + "' (arch: " +
+                        CCtx().GetArch() + "); requires TAR/leaptr support.");
+  if (pl_depth == 0)
+    Error1(n.LOC(),
+           "explicit vector operations must be inside a parallel-by scope.");
+  auto cursor_id = n.Cursor();
+  if (!cursor_id || !SSTab().IsDeclared(cursor_id->name)) {
+    Error1(n.LOC(), "vector cursor stride operation requires a declared "
+                    "cursor created by 'vec.leaptr'.");
+    SetNodeType(n, MakeNoValueType());
+    return false;
+  }
+  auto cursor_ty = dyn_cast<VectorCursorType>(GetSymbolType(cursor_id->name));
+  if (!cursor_ty) {
+    Error1(cursor_id->LOC(),
+           "vector cursor stride operation expects a cursor created by "
+           "'vec.leaptr', but '" +
+               cursor_id->name + "' is not a vector cursor.");
+    SetNodeType(n, MakeNoValueType());
+    return false;
+  }
+  if (n.Slot() >= cursor_ty->StrideCount()) {
+    Error1(n.LOC(), "vector cursor stride slot " + std::to_string(n.Slot()) +
+                        " is out of range for a cursor with " +
+                        std::to_string(cursor_ty->StrideCount()) +
+                        " stride(s).");
+  }
+  SetNodeType(n, MakeNoValueType());
+  return error_count_before == error_count;
+}
+
 bool EarlySemantics::Visit(AST::Assignment& n) {
   TraceEachVisit(n);
   auto constant_init = IntegerConstant(n.value);
@@ -1938,6 +2212,13 @@ bool EarlySemantics::Visit(AST::Assignment& n) {
     assert(sty && "internal error: failed to find the type.");
     if (!CheckInitializerType(sty, n.GetName(), n.value->LOC())) return false;
 
+    if (isa<VectorCursorType>(sty) &&
+        !isa<AST::VectorCursor>(AST::Ref(n.value))) {
+      Error1(n.LOC(), "vector cursor values cannot be copied; initialize a "
+                      "cursor directly from 'vec.leaptr(...)'.");
+      return false;
+    }
+
     if (isa<MDSpanType>(sty)) {
       Error1(loc, "use ':' to define the \"" + STR(*sty) + "\" type variable.");
       return false;
@@ -1974,6 +2255,13 @@ bool EarlySemantics::Visit(AST::Assignment& n) {
 
   auto vty = GetSymbolType(n.GetName()); // variable type
   auto ety = NodeType(*n.value);         // assignment expression type
+
+  if (isa<VectorCursorType>(ety) || isa<VectorCursorType>(vty)) {
+    Error1(n.LOC(), "vector cursors are streaming objects and cannot be "
+                    "copied or re-assigned.");
+    SetNodeType(n, MakeUnknownType());
+    return false;
+  }
 
   // placeholder can be reassigned
   if (isa<PlaceHolderType>(vty)) {
@@ -2060,6 +2348,13 @@ bool EarlySemantics::Visit(AST::Identifier& n) {
     return true;
   }
 
+  if (!in_decl && optional_global_params.count(n.name) &&
+      !IsOptionalGuarded(n.name) && in_optional_presence_pred == 0) {
+    Error1(n.LOC(), "optional parameter '" + n.name +
+                        "' can only be used inside an 'if (" + n.name +
+                        ")' guard.");
+  }
+
   if (in_decl) {
     if (allow_named_dim) {
       if (!SSTab().DeclaredInScope(n.name))
@@ -2109,6 +2404,16 @@ bool EarlySemantics::Visit(AST::Parameter& n) {
     }
   }
 
+  if (n.IsOptional()) {
+    if (!CCtx().TargetSupportsOptionalGlobalSpan())
+      Error1(n.LOC(), "optional global parameters are not supported by "
+                      "target '" +
+                          CCtx().TargetName() + "'.");
+    if (n.GetAttr() != ParamAttr::GLOBAL_INPUT || !isa<SpannedType>(nty))
+      Error1(n.LOC(), "optional parameters must be global spanned parameters.");
+    if (!n.HasSymbol()) Error1(n.LOC(), "optional parameters must be named.");
+  }
+
   if (n.GetAttr() == ParamAttr::GLOBAL_INPUT) {
     if (auto sty = dyn_cast<SpannedType>(nty))
       sty->SetStorage(Storage::GLOBAL);
@@ -2147,6 +2452,7 @@ bool EarlySemantics::Visit(AST::Parameter& n) {
                                 ty->GetMDSpanType()); // named dim is integer
     }
     ModifySymbolType(n.sym->name, nty);
+    if (n.IsOptional()) optional_global_params.insert(n.sym->name);
   }
 
   SetNodeType(n, nty);
@@ -4086,6 +4392,25 @@ bool EarlySemantics::Visit(AST::WhileBlock& n) {
 
 bool EarlySemantics::Visit(AST::IfElseBlock& n) {
   TraceEachVisit(n);
+  if (n.pred && n.pred->HasNote("optional_presence")) {
+    if (in_optional_presence_pred > 0) --in_optional_presence_pred;
+    n.pred->SetType(MakeBooleanType());
+    return true;
+  }
+  {
+    bool negated = false;
+    if (auto id = GetOptionalPresenceId(n.pred, negated)) {
+      auto ty = GetSymbolType(id->name);
+      if (auto sty = dyn_cast<SpannedType>(ty);
+          sty && sty->GetStorage() == Storage::GLOBAL) {
+        Error1(n.pred->LOC(), "if (" + id->name +
+                                  ") is only a presence test for optional "
+                                  "global parameters; '" +
+                                  id->name + "' is not optional.");
+        return true;
+      }
+    }
+  }
   if (auto ref = n.pred->GetReference(); ref) {
     if (auto c = dyn_cast<AST::Call>(ref);
         c && isa<UnknownType>(c->GetType())) {

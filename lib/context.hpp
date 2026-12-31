@@ -1083,6 +1083,12 @@ public:
   bool TargetSupportsExplicitVector() const {
     return GetTarget().SupportsExplicitVector(GetArch());
   }
+  bool TargetSupportsExplicitVectorCursor() const {
+    return GetTarget().SupportsExplicitVectorCursor(GetArch());
+  }
+  bool TargetSupportsOptionalGlobalSpan() const {
+    return GetTarget().SupportsOptionalGlobalSpan(GetArch());
+  }
   bool TargetSupportAsyncDMA() const {
     return HasFeature(ChoreoFeature::ASYNC_DMA, GetArch());
   }

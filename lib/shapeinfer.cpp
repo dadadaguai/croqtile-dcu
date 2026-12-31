@@ -331,6 +331,11 @@ bool ShapeInference::Visit(AST::Expr& n) {
   TraceEachVisit(n);
   if (cannot_proceed) return true;
 
+  if (n.HasNote("optional_presence")) {
+    cur_vn.Invalidate();
+    return true;
+  }
+
   if (!CanBeValueNumbered(&n)) {
     cur_vn.Invalidate();
     return true;
@@ -2416,6 +2421,11 @@ bool ShapeInference::Visit(AST::InThreadsBlock& n) {
 bool ShapeInference::Visit(AST::IfElseBlock& n) {
   TraceEachVisit(n);
 
+  if (n.GetPred()->HasNote("optional_presence")) {
+    InvalidateVisitorValNOs();
+    return true;
+  }
+
   if (!isa<AST::Call>(n.GetPred()) && HasValNo(*n.GetPred())) {
     auto valno = GetValNo(*n.GetPred());
     auto vl = vn.GenValueListFromValueNumber(valno);
@@ -2548,7 +2558,10 @@ bool ShapeInference::CanBeValueNumbered(AST::Node* n) const {
   // if (isa<AST::ChunkAt>(n)) return false;
   if (isa<AST::StringLiteral>(n)) return false;
   if (isa<AST::DataAccess>(n)) return false;
-  if (isa<AST::VectorIndex>(n) || isa<AST::VectorMemory>(n)) return false;
+  if (isa<AST::VectorIndex>(n) || isa<AST::VectorMemory>(n) ||
+      isa<AST::VectorCursor>(n) || isa<AST::VectorCursorMemory>(n) ||
+      isa<AST::VectorCursorStride>(n))
+    return false;
   if (auto call = dyn_cast<AST::Call>(n)) {
     if (!(call->IsExpr() && call->IsArith() && call->arguments &&
           call->arguments->Count() == 2 &&
@@ -2572,6 +2585,7 @@ bool ShapeInference::CanBeValueNumbered(AST::Node* n) const {
   if (isa<VoidType>(nty)) return false;
   if (isa<StreamType>(nty)) return false;
   if (isa<VectorType>(nty)) return false;
+  if (isa<VectorCursorType>(nty)) return false;
 
   if (auto e = dyn_cast<AST::Expr>(n)) {
     if (e->op == Op::ElemOf) return false;
