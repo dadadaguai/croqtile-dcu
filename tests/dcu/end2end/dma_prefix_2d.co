@@ -1,0 +1,52 @@
+// REQUIRES: TARGET-DCU
+// RUN: choreo -gs %target %dcu_arch %s | bash -s -- --execute | FileCheck --match-full-lines %s
+
+__co__ auto prefix_2d(s32 [2, 3] input, s32 [2, 5] init) {
+  s32 [2, 5] output;
+  parallel p by 1 : block {
+    parallel t by 64 : thread {
+      shared s32 [2, 5] tile;
+      dma.copy init => tile : block;
+      dma.copy input => tile : block;
+      dma.copy tile => output : block;
+    }
+  }
+  return output;
+}
+
+__co__ auto prefix_zfill(s32 [2, 3] input, s32 [2, 5] init) {
+  s32 [2, 5] output;
+  parallel p by 1 : block {
+    parallel t by 64 : thread {
+      shared s32 [2, 5] tile;
+      dma.copy init => tile : block;
+      dma.copy.zfill input => tile : block;
+      dma.copy tile => output : block;
+    }
+  }
+  return output;
+}
+
+int main() {
+  auto input = choreo::make_spandata<choreo::s32>(2, 3);
+  auto init = choreo::make_spandata<choreo::s32>(2, 5);
+  for (int i = 0; i < 2; ++i) {
+    for (int j = 0; j < 3; ++j) input[i][j] = i * 3 + j + 1;
+    for (int j = 0; j < 5; ++j) init[i][j] = -1;
+  }
+  auto plain = prefix_2d(input.view(), init.view());
+  auto zero = prefix_zfill(input.view(), init.view());
+  for (int i = 0; i < 2; ++i)
+    for (int j = 0; j < 5; ++j) {
+      int value = i * 3 + j + 1;
+      if (plain[i][j] != (j < 3 ? value : -1) ||
+          zero[i][j] != (j < 3 ? value : 0)) {
+        std::cerr << "Mismatch at [" << i << "][" << j << "] copy="
+                  << plain[i][j] << " zfill=" << zero[i][j] << std::endl;
+        return 1;
+      }
+    }
+  std::cout << "DMA prefix passed" << std::endl;
+}
+
+// CHECK: DMA prefix passed
